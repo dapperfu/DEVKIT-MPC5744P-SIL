@@ -1,0 +1,10 @@
+[package]
+name = "devkit-mpc5744p-sil"
+version = "0.1.0"
+edition = "2021"
+description = "DEVKIT-MPC5744P board view. D7 follows Hello_World_FreeRTOS under QEMU."
+publish = false
+
+[dependencies]
+eframe = "0.33"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
