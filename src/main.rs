@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+mod dbc;
 mod record;
 mod serve;
 use record::{Recording, Sample};
@@ -98,6 +99,8 @@ struct Board {
     t: u64,
     /// CAN frames in the `candump -ta` display format.
     can: Vec<String>,
+    /// Frames not yet handed to the DBC decoder.
+    frames: Vec<dbc::Frame>,
     /// Inputs as last driven, for the recorder.
     sw: [bool; 2],
     rv1: u16,
@@ -307,6 +310,12 @@ struct View {
     show_can: bool,
     /// The CAN view floats in its own window instead of sitting under the board.
     can_popped: bool,
+    /// The loaded DBC; the CAN view shows its signals in a table.
+    decoder: Option<dbc::Decoder>,
+    /// Show the scrolling dump even with a DBC loaded.
+    can_raw: bool,
+    /// Highlight changed values in amber for a second.
+    can_diff: bool,
     /// `--record`: recording starts with each session and is saved here on exit.
     record_to: Option<PathBuf>,
 }
@@ -606,8 +615,42 @@ impl View {
             if ui.button(label).clicked() {
                 self.can_popped = !self.can_popped;
             }
+            ui.separator();
+            if ui.button("Load DBC…").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("CAN database", &["dbc", "DBC"])
+                    .pick_file()
+                {
+                    match std::fs::read(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|b| dbc::Dbc::parse(&String::from_utf8_lossy(&b)))
+                    {
+                        Ok(d) => {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            self.decoder = Some(dbc::Decoder::new(d, name.into_owned()));
+                        }
+                        Err(e) => board.status = format!("DBC {}: {e}", path.display()),
+                    }
+                }
+            }
+            if let Some(d) = &self.decoder {
+                ui.weak(&d.name);
+                if ui.small_button("✕").on_hover_text("Unload the DBC").clicked() {
+                    self.decoder = None;
+                }
+            }
+            if self.decoder.is_some() {
+                ui.checkbox(&mut self.can_diff, "diff")
+                    .on_hover_text("Highlight a changed value in amber for 1 s");
+                ui.checkbox(&mut self.can_raw, "Raw dump");
+            }
         });
         ui.separator();
+        if let (Some(d), false) = (&self.decoder, self.can_raw) {
+            drop(board);
+            signal_table(ui, d, self.can_diff);
+            return;
+        }
         let row = ui.text_style_height(&egui::TextStyle::Monospace);
         egui::ScrollArea::both()
             .id_salt("can")
@@ -644,6 +687,9 @@ impl View {
             texture,
             show_can: true,
             can_popped: false,
+            decoder: None,
+            can_raw: false,
+            can_diff: false,
             pot: 2048,
             sent_pot: None,
             switches: [false; 2],
@@ -671,6 +717,10 @@ impl eframe::App for View {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.label(&board.status);
         });
+        let frames = std::mem::take(&mut self.session.board.lock().expect("board lock").frames);
+        if let Some(d) = &mut self.decoder {
+            frames.iter().for_each(|f| d.feed(f));
+        }
         self.can_window(ctx);
         if self.show_can && !self.can_popped {
             // Docked under the board; drag the top edge to resize it.
@@ -736,6 +786,65 @@ impl Board {
             ..Default::default()
         }
     }
+}
+
+/// Message, signal, rate and value for every signal in the DBC, one row each,
+/// updated in place.
+fn signal_table(ui: &mut egui::Ui, d: &dbc::Decoder, diff: bool) {
+    use egui_extras::{Column, TableBuilder};
+    let amber = egui::Color32::from_rgb(255, 176, 0);
+    let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
+    let rows: Vec<(&dbc::Message, &dbc::Signal)> = d
+        .dbc
+        .messages
+        .values()
+        .flat_map(|m| m.signals.iter().map(move |s| (m, s)))
+        .collect();
+    TableBuilder::new(ui)
+        .id_salt("can-signals")
+        .striped(true)
+        .resizable(true)
+        .auto_shrink(false)
+        .column(Column::auto().at_least(140.0))
+        .column(Column::auto().at_least(160.0))
+        .column(Column::auto().at_least(80.0))
+        .column(Column::remainder())
+        .header(row_h, |mut h| {
+            for t in ["Message", "Signal", "Rate", "Value"] {
+                h.col(|ui| {
+                    ui.strong(t);
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(row_h, rows.len(), |mut row| {
+                let (m, s) = rows[row.index()];
+                let st = d.state.get(&m.id);
+                let id = m.id & !dbc::EXT_FLAG;
+                row.col(|ui| {
+                    ui.monospace(format!("{id:03X} {}", m.name));
+                });
+                row.col(|ui| {
+                    ui.monospace(&s.name);
+                });
+                row.col(|ui| {
+                    let rate = st.and_then(|st| st.rate());
+                    ui.monospace(rate.map_or("—".into(), |r| format!("{r:.1} Hz")));
+                });
+                row.col(|ui| match st.and_then(|st| st.last.get(&s.name)) {
+                    Some((v, changed)) => {
+                        let mut text = egui::RichText::new(v).monospace();
+                        if diff && changed.elapsed() < Duration::from_secs(1) {
+                            text = text.background_color(amber).color(egui::Color32::BLACK);
+                        }
+                        ui.label(text);
+                    }
+                    None => {
+                        ui.weak("—");
+                    }
+                });
+            });
+        });
 }
 
 fn paint_channel(ui: &egui::Ui, center: egui::Pos2, radius: f32, on: bool, color: egui::Color32) {
@@ -1004,6 +1113,12 @@ fn tail_can(path: &Path, board: &Arc<Mutex<Board>>) {
                         board.can.drain(..CAN_LINES / 10);
                     }
                     board.can.push(text);
+                    if let Some(f) = dbc::parse_log_frame(line.trim_end()) {
+                        if board.frames.len() >= CAN_LINES {
+                            board.frames.drain(..CAN_LINES / 10);
+                        }
+                        board.frames.push(f);
+                    }
                 }
                 line.clear();
             }
