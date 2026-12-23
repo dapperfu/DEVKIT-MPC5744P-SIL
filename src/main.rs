@@ -5,7 +5,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,8 +18,57 @@ const BOARD_JPEG: &[u8] = include_bytes!("../assets/devkit-mpc5744p.jpg");
 /// Center of D7 on the photograph, as a fraction of the image width and height.
 /// The RGB LED sits on the right half of the board, between the potentiometer
 /// and the user switches.
-const D7_X: f32 = 0.78;
-const D7_Y: f32 = 0.50;
+const D7_X: f32 = 0.884;
+const D7_Y: f32 = 0.501;
+
+/// Lines the CAN window keeps before it drops the oldest.
+const CAN_LINES: usize = 5000;
+
+/// Where the board's CAN bus is bridged on the host, through QEMU's
+/// `can-host-socketcan` backend. `candump <iface>` then sees the frames, and an
+/// XCP master on the same interface can calibrate the target.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum CanBind {
+    Off,
+    /// can0 if a real adapter is present, otherwise vcan0.
+    Auto,
+    Iface(String),
+}
+
+impl CanBind {
+    fn parse(arg: &str) -> Self {
+        match arg {
+            "off" | "none" => CanBind::Off,
+            "auto" => CanBind::Auto,
+            iface => CanBind::Iface(iface.to_string()),
+        }
+    }
+
+    /// The host interface to open, or why there is none.
+    fn resolve(&self) -> Result<Option<String>, String> {
+        match self {
+            CanBind::Off => Ok(None),
+            CanBind::Iface(name) if iface_exists(name) => Ok(Some(name.clone())),
+            CanBind::Iface(name) => Err(missing_iface(name)),
+            CanBind::Auto => ["can0", "vcan0"]
+                .into_iter()
+                .find(|n| iface_exists(n))
+                .map(|n| Some(n.to_string()))
+                .ok_or_else(|| missing_iface("vcan0")),
+        }
+    }
+}
+
+fn iface_exists(name: &str) -> bool {
+    Path::new("/sys/class/net").join(name).exists()
+}
+
+fn missing_iface(name: &str) -> String {
+    format!(
+        "CAN interface {name} does not exist; create it with: \
+         sudo modprobe vcan && sudo ip link add dev {name} type vcan && sudo ip link set up {name}"
+    )
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Channel {
@@ -27,15 +77,112 @@ enum Channel {
     Blue,
 }
 
+#[derive(Default)]
 struct Board {
     red: bool,
     green: bool,
     blue: bool,
     status: String,
+    /// Virtual time of the last SYNC, in ns.
+    t: u64,
+    /// CAN frames in the `candump -ta` display format.
+    can: Vec<String>,
+}
+
+/// Run control for one QEMU session, shared by the window and the harness thread.
+struct Ctrl {
+    state: Mutex<CtrlState>,
+    cv: Condvar,
+    child: Mutex<Option<Child>>,
+    /// The sil socket and the next harness `seq`, once HELLO has gone out.
+    sil: Mutex<Option<(UnixStream, i64)>>,
+}
+
+struct CtrlState {
+    running: bool,
+    /// Quanta still to run while stopped.
+    steps: u32,
+    quit: bool,
+}
+
+impl Ctrl {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(CtrlState {
+                running: true,
+                steps: 0,
+                quit: false,
+            }),
+            cv: Condvar::new(),
+            child: Mutex::new(None),
+            sil: Mutex::new(None),
+        }
+    }
+
+    /// Sends one harness message, giving it the next `seq`.
+    fn send(&self, mut msg: Value) -> Result<(), String> {
+        let mut sil = self.sil.lock().expect("sil lock");
+        let (stream, seq) = sil.as_mut().ok_or("harness not connected")?;
+        msg["v"] = json!(2);
+        msg["seq"] = json!(*seq);
+        *seq += 1;
+        send_line(stream, &msg)
+    }
+
+    /// DRIVE on a board part: `part:SW1` 0/1, `part:RV1` 0..4095.
+    fn drive(&self, id: &str, value: u32) {
+        let _ = self.send(json!({"type": "DRIVE", "id": id, "value": value}));
+    }
+
+    fn update(&self, f: impl FnOnce(&mut CtrlState)) {
+        f(&mut self.state.lock().expect("ctrl lock"));
+        self.cv.notify_all();
+    }
+
+    fn running(&self) -> bool {
+        self.state.lock().expect("ctrl lock").running
+    }
+
+    /// Ends the session: QEMU is killed, which closes the sil socket.
+    fn shutdown(&self) {
+        self.update(|s| s.quit = true);
+        if let Some(mut child) = self.child.lock().expect("child lock").take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn quitting(&self) -> bool {
+        self.state.lock().expect("ctrl lock").quit
+    }
+
+    /// Blocks at a SYNC until the machine may run one more quantum.
+    /// Returns None on quit, otherwise whether it had to wait.
+    fn wait_turn(&self) -> Option<bool> {
+        let mut state = self.state.lock().expect("ctrl lock");
+        let mut waited = false;
+        loop {
+            if state.quit {
+                return None;
+            }
+            if state.running {
+                return Some(waited);
+            }
+            if state.steps > 0 {
+                state.steps -= 1;
+                return Some(waited);
+            }
+            waited = true;
+            state = self
+                .cv
+                .wait_timeout(state, Duration::from_millis(100))
+                .expect("ctrl lock")
+                .0;
+        }
+    }
 }
 
 struct Sim {
-    child: Child,
     _dir: tempfile_dir::Dir,
 }
 
@@ -52,16 +199,33 @@ mod tempfile_dir {
     }
 }
 
-fn main() -> eframe::Result {
-    let board = Arc::new(Mutex::new(Board {
-        red: false,
-        green: false,
-        blue: false,
-        status: "starting QEMU".to_string(),
-    }));
-    let sim_board = Arc::clone(&board);
-    thread::spawn(move || run_qemu(sim_board));
+const USAGE: &str = "usage: devkit-mpc5744p-sil [ELF] [--can auto|off|IFACE]";
 
+fn main() -> eframe::Result {
+    let mut elf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf");
+    let mut can = CanBind::Auto;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--can" => match args.next() {
+                Some(v) => can = CanBind::parse(&v),
+                None => {
+                    eprintln!("{USAGE}");
+                    std::process::exit(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            _ if arg.starts_with('-') => {
+                eprintln!("unknown option {arg}\n{USAGE}");
+                std::process::exit(2);
+            }
+            _ => elf = PathBuf::from(arg),
+        }
+    }
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 720.0]),
         ..Default::default()
@@ -69,17 +233,264 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "DEVKIT-MPC5744P",
         native,
-        Box::new(|cc| Ok(Box::new(View::new(cc, board)))),
+        Box::new(|cc| Ok(Box::new(View::new(cc, elf, can)))),
     )
 }
 
-struct View {
+struct Session {
     board: Arc<Mutex<Board>>,
+    ctrl: Arc<Ctrl>,
+}
+
+impl Session {
+    fn start(elf: PathBuf, can: CanBind) -> Self {
+        let board = Arc::new(Mutex::new(Board {
+            status: format!("starting QEMU with {}", elf.display()),
+            ..Default::default()
+        }));
+        let ctrl = Arc::new(Ctrl::new());
+        let (b, c) = (Arc::clone(&board), Arc::clone(&ctrl));
+        thread::spawn(move || run_qemu(b, c, elf, can));
+        Self { board, ctrl }
+    }
+}
+
+struct View {
+    session: Session,
+    pot: u32,
+    sent_pot: Option<u32>,
+    switches: [bool; 2],
+    elf: PathBuf,
+    can_bind: CanBind,
+    /// Text of the custom interface field in Settings.
+    can_custom: String,
     texture: egui::TextureHandle,
+    show_can: bool,
+    /// The CAN view floats in its own window instead of sitting under the board.
+    can_popped: bool,
 }
 
 impl View {
-    fn new(cc: &eframe::CreationContext<'_>, board: Arc<Mutex<Board>>) -> Self {
+    fn load(&mut self, elf: PathBuf) {
+        self.session.ctrl.shutdown();
+        self.elf = elf.clone();
+        self.session = Session::start(elf, self.can_bind.clone());
+        self.sent_pot = None;
+        self.switches = [false; 2];
+    }
+
+    /// RV1 and the user switches SW1/SW2, driven through the harness.
+    fn input_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("inputs").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("RV1");
+                ui.add(egui::Slider::new(&mut self.pot, 0..=4095).text("travel"));
+                ui.separator();
+                for (i, pressed) in self.switches.iter_mut().enumerate() {
+                    let button = ui
+                        .add(egui::Button::new(format!("SW{}", i + 1)).selected(*pressed))
+                        .on_hover_text("Pressed while the mouse button is held");
+                    let now = button.is_pointer_button_down_on();
+                    if now != *pressed {
+                        *pressed = now;
+                        self.session
+                            .ctrl
+                            .drive(&format!("part:SW{}", i + 1), u32::from(now));
+                    }
+                }
+            });
+        });
+        let connected = self.session.ctrl.sil.lock().expect("sil lock").is_some();
+        if connected && self.sent_pot != Some(self.pot) {
+            self.session.ctrl.drive("part:RV1", self.pot);
+            self.sent_pot = Some(self.pot);
+        }
+    }
+
+    fn menu_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("menu").show(ctx, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("Load ELF…").clicked() {
+                        ui.close();
+                        let start = self.elf.parent().map(Path::to_path_buf);
+                        let mut dialog = rfd::FileDialog::new()
+                            .set_title("Load ELF")
+                            .add_filter("ELF", &["elf"])
+                            .add_filter("All files", &["*"]);
+                        if let Some(dir) = start {
+                            dialog = dialog.set_directory(dir);
+                        }
+                        if let Some(path) = dialog.pick_file() {
+                            self.load(path);
+                        }
+                    }
+                    if ui.button("Reload").clicked() {
+                        ui.close();
+                        self.load(self.elf.clone());
+                    }
+                    ui.separator();
+                    if ui.button("Quit").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                ui.menu_button("Simulation", |ui| {
+                    let running = self.session.ctrl.running();
+                    if ui.add_enabled(!running, egui::Button::new("Run")).clicked() {
+                        self.run();
+                        ui.close();
+                    }
+                    if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
+                        self.stop();
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(!running, egui::Button::new("Step"))
+                        .clicked()
+                    {
+                        self.step();
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Settings", |ui| {
+                    ui.label("CAN bus on the host (socketcan)");
+                    let before = self.can_bind.clone();
+                    let mut bind = before.clone();
+                    ui.radio_value(&mut bind, CanBind::Auto, "Auto: can0 if present, else vcan0");
+                    ui.radio_value(&mut bind, CanBind::Iface("vcan0".into()), "vcan0");
+                    ui.radio_value(&mut bind, CanBind::Iface("can0".into()), "can0");
+                    ui.horizontal(|ui| {
+                        let custom = CanBind::Iface(self.can_custom.clone());
+                        ui.radio_value(&mut bind, custom, "Other:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.can_custom).desired_width(80.0),
+                        );
+                    });
+                    ui.radio_value(&mut bind, CanBind::Off, "Off (log only)");
+                    match before.resolve() {
+                        Ok(Some(i)) => ui.weak(format!("bound to {i}")),
+                        Ok(None) => ui.weak("not bound"),
+                        Err(_) => ui.weak("interface missing"),
+                    };
+                    if bind != before {
+                        self.can_bind = bind;
+                        ui.close();
+                        self.load(self.elf.clone());
+                    }
+                });
+                ui.menu_button("View", |ui| {
+                    ui.checkbox(&mut self.show_can, "CAN traffic");
+                    ui.add_enabled(
+                        self.show_can,
+                        egui::Checkbox::new(&mut self.can_popped, "Pop out CAN traffic"),
+                    );
+                });
+            });
+        });
+    }
+
+    fn tool_bar(&mut self, ctx: &egui::Context, t: u64) {
+        egui::TopBottomPanel::top("tools").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let running = self.session.ctrl.running();
+                if ui
+                    .add_enabled(!running, egui::Button::new("▶ Run"))
+                    .clicked()
+                {
+                    self.run();
+                }
+                if ui
+                    .add_enabled(running, egui::Button::new("⏹ Stop"))
+                    .clicked()
+                {
+                    self.stop();
+                }
+                if ui
+                    .add_enabled(!running, egui::Button::new("⏭ Step"))
+                    .on_hover_text("Run one 1 ms lockstep quantum")
+                    .clicked()
+                {
+                    self.step();
+                }
+                ui.separator();
+                ui.monospace(format!("t = {:.3} ms", t as f64 / 1e6));
+                ui.separator();
+                let name = self
+                    .elf
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                ui.label(name);
+                ui.separator();
+                match self.can_bind.resolve() {
+                    Ok(Some(i)) => ui.label(format!("CAN ⇄ {i}")),
+                    Ok(None) => ui.weak("CAN not bound"),
+                    Err(e) => ui
+                        .colored_label(ui.visuals().warn_fg_color, "CAN interface missing")
+                        .on_hover_text(e),
+                };
+            });
+        });
+    }
+
+    fn run(&self) {
+        self.session.ctrl.update(|s| s.running = true);
+    }
+
+    fn stop(&self) {
+        self.session.ctrl.update(|s| {
+            s.running = false;
+            s.steps = 0;
+        });
+    }
+
+    fn step(&self) {
+        self.session.ctrl.update(|s| s.steps += 1);
+    }
+
+    /// The floating CAN window, when it is popped out.
+    fn can_window(&mut self, ctx: &egui::Context) {
+        if !self.show_can || !self.can_popped {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("CAN traffic")
+            .open(&mut open)
+            .default_size([560.0, 320.0])
+            .show(ctx, |ui| self.can_contents(ui));
+        self.show_can = open;
+    }
+
+    /// Frame count, Clear, Dock/Pop out, and the frames in `candump -ta` form.
+    fn can_contents(&mut self, ui: &mut egui::Ui) {
+        let mut board = self.session.board.lock().expect("board lock");
+        ui.horizontal(|ui| {
+            if !self.can_popped {
+                ui.strong("CAN traffic");
+            }
+            ui.label(format!("{} frames", board.can.len()));
+            if ui.button("Clear").clicked() {
+                board.can.clear();
+            }
+            let label = if self.can_popped { "Dock" } else { "Pop out" };
+            if ui.button(label).clicked() {
+                self.can_popped = !self.can_popped;
+            }
+        });
+        ui.separator();
+        let row = ui.text_style_height(&egui::TextStyle::Monospace);
+        egui::ScrollArea::both()
+            .id_salt("can")
+            .stick_to_bottom(true)
+            .auto_shrink(false)
+            .show_rows(ui, row, board.can.len(), |ui, range| {
+                for line in &board.can[range] {
+                    ui.monospace(line);
+                }
+            });
+    }
+
+    fn new(cc: &eframe::CreationContext<'_>, elf: PathBuf, can: CanBind) -> Self {
         let image = image::load_from_memory(BOARD_JPEG).expect("board jpeg");
         let rgba = image.to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
@@ -87,14 +498,49 @@ impl View {
         let texture =
             cc.egui_ctx
                 .load_texture("devkit-mpc5744p", color, egui::TextureOptions::LINEAR);
-        Self { board, texture }
+        Self {
+            session: Session::start(elf.clone(), can.clone()),
+            elf,
+            can_custom: match &can {
+                CanBind::Iface(i) => i.clone(),
+                _ => "slcan0".into(),
+            },
+            can_bind: can,
+            texture,
+            show_can: true,
+            can_popped: false,
+            pot: 2048,
+            sent_pot: None,
+            switches: [false; 2],
+        }
     }
 }
 
 impl eframe::App for View {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint();
-        let board = self.board.lock().expect("board lock").clone_lights();
+        let board = self
+            .session
+            .board
+            .lock()
+            .expect("board lock")
+            .clone_lights();
+        self.menu_bar(ctx);
+        self.tool_bar(ctx, board.t);
+        self.input_bar(ctx);
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.label(&board.status);
+        });
+        self.can_window(ctx);
+        if self.show_can && !self.can_popped {
+            // Docked under the board; drag the top edge to resize it.
+            egui::TopBottomPanel::bottom("can")
+                .resizable(true)
+                .default_height(220.0)
+                .min_height(80.0)
+                .max_height(ctx.content_rect().height() * 0.8)
+                .show(ctx, |ui| self.can_contents(ui));
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             let available = ui.available_size();
             let image_size = self.texture.size_vec2();
@@ -130,8 +576,11 @@ impl eframe::App for View {
                 board.blue,
                 egui::Color32::from_rgb(40, 80, 230),
             );
-            ui.label(board.status);
         });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.session.ctrl.shutdown();
     }
 }
 
@@ -142,6 +591,8 @@ impl Board {
             green: self.green,
             blue: self.blue,
             status: self.status.clone(),
+            t: self.t,
+            can: Vec::new(),
         }
     }
 }
@@ -155,31 +606,65 @@ fn paint_channel(ui: &egui::Ui, center: egui::Pos2, radius: f32, on: bool, color
     ui.painter().circle_filled(center, radius, color);
 }
 
-fn run_qemu(board: Arc<Mutex<Board>>) {
-    let elf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf");
-    if let Err(err) = run_qemu_inner(&board, &elf) {
-        set_status(&board, err);
+fn run_qemu(board: Arc<Mutex<Board>>, ctrl: Arc<Ctrl>, elf: PathBuf, can: CanBind) {
+    let result = run_qemu_inner(&board, &ctrl, &elf, &can);
+    if !ctrl.quitting() {
+        match result {
+            Err(err) => set_status(&board, err),
+            Ok(()) => set_status(&board, "QEMU exited"),
+        }
     }
+    ctrl.shutdown();
 }
 
-fn run_qemu_inner(board: &Arc<Mutex<Board>>, elf: &Path) -> Result<(), String> {
+fn run_qemu_inner(
+    board: &Arc<Mutex<Board>>,
+    ctrl: &Ctrl,
+    elf: &Path,
+    can: &CanBind,
+) -> Result<(), String> {
     if !Path::new(QEMU).is_file() {
         return Err(format!("QEMU is not at {QEMU}"));
     }
     if !elf.is_file() {
         return Err(format!("ELF is not at {}", elf.display()));
     }
-    let dir = std::env::temp_dir().join(format!("devkit-sil-{}", std::process::id()));
+    static SESSION: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "devkit-sil-{}-{}",
+        std::process::id(),
+        SESSION.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let sil_path = dir.join("sil.sock");
     let qmp_path = dir.join("qmp.sock");
-    let mut child = Command::new(QEMU)
+    let can_path = dir.join("can0.log");
+    // A missing interface is reported but does not stop the simulation.
+    let (host_if, can_note) = match can.resolve() {
+        Ok(Some(i)) => (Some(i.clone()), format!("CAN bridged to {i}")),
+        Ok(None) => (None, String::new()),
+        Err(e) => (None, e),
+    };
+    let mut cmd = Command::new(QEMU);
+    cmd.args(["-object", "can-bus,id=canbus0"]);
+    // The host backends must come after the bus they link to.
+    if let Some(i) = &host_if {
+        cmd.args([
+            "-object",
+            &format!("can-host-socketcan,id=canhost0,if={i},canbus=canbus0"),
+        ]);
+    }
+    let mut child = cmd
         .args([
             "-display",
             "none",
             "-M",
-            "devkit-mpc5744p,sil=sil,sil-strict=on",
+            "devkit-mpc5744p,sil=sil,sil-strict=on,canbus0=canbus0",
+            "-object",
+            &format!(
+                "can-host-candump,id=canlog0,file={},if=can0,canbus=canbus0",
+                can_path.display()
+            ),
             "-chardev",
             &format!(
                 "socket,id=sil,path={},server=on,wait=off",
@@ -214,19 +699,25 @@ fn run_qemu_inner(board: &Arc<Mutex<Board>>, elf: &Path) -> Result<(), String> {
         });
     }
 
-    let mut held = Some(Sim {
-        child,
+    *ctrl.child.lock().expect("child lock") = Some(child);
+    if !can_note.is_empty() {
+        set_status(board, can_note);
+    }
+    if ctrl.quitting() {
+        return Ok(());
+    }
+    let _held = Sim {
         _dir: tempfile_dir::Dir(dir),
-    });
+    };
+    let can_board = Arc::clone(board);
+    thread::spawn(move || tail_can(&can_path, &can_board));
 
-    let qmp = connect_unix(&qmp_path).map_err(|err| qemu_failure(&mut held, &qemu_log, err))?;
+    let qmp = connect_unix(&qmp_path).map_err(|err| qemu_failure(ctrl, &qemu_log, err))?;
     let hash = map_hash(qmp)?;
-    let mut sil = connect_unix(&sil_path)?;
-    send_line(
-        &mut sil,
-        &json!({
-            "v": 2,
-            "seq": 0,
+    let sil = connect_unix(&sil_path)?;
+    let reader = BufReader::new(sil.try_clone().map_err(|e| e.to_string())?);
+    *ctrl.sil.lock().expect("sil lock") = Some((sil, 0));
+    ctrl.send(json!({
             "type": "HELLO",
             "version": 2,
             "board": "DEVKIT-MPC5744P",
@@ -236,12 +727,9 @@ fn run_qemu_inner(board: &Arc<Mutex<Board>>, elf: &Path) -> Result<(), String> {
             "mode": "lockstep",
             "quantum_ns": 1_000_000,
             "observe": "events"
-        }),
-    )?;
+    }))?;
 
-    let mut seq_out: i64 = 1;
     let mut origin: Option<(u64, Instant)> = None;
-    let reader = BufReader::new(sil.try_clone().map_err(|e| e.to_string())?);
     for line in reader.lines() {
         let line = line.map_err(|e| e.to_string())?;
         let msg: Value = match serde_json::from_str(&line) {
@@ -262,22 +750,20 @@ fn run_qemu_inner(board: &Arc<Mutex<Board>>, elf: &Path) -> Result<(), String> {
             }
             Some("SYNC") => {
                 let t = msg.get("t").and_then(Value::as_u64).unwrap_or(0);
+                board.lock().expect("board lock").t = t;
+                match ctrl.wait_turn() {
+                    None => break,
+                    // Real-time pacing starts over after a stop.
+                    Some(true) => origin = Some((t, Instant::now())),
+                    Some(false) => {}
+                }
                 let start = *origin.get_or_insert((t, Instant::now()));
                 let due = start.1 + Duration::from_nanos(t.saturating_sub(start.0));
                 if let Some(wait) = due.checked_duration_since(Instant::now()) {
                     thread::sleep(wait);
                 }
                 let sync_seq = msg.get("seq").and_then(Value::as_i64).unwrap_or(0);
-                send_line(
-                    &mut sil,
-                    &json!({
-                        "v": 2,
-                        "seq": seq_out,
-                        "type": "CONTINUE",
-                        "ref": sync_seq
-                    }),
-                )?;
-                seq_out += 1;
+                ctrl.send(json!({"type": "CONTINUE", "ref": sync_seq}))?;
             }
             Some("ERROR") => {
                 let code = msg.get("code").and_then(Value::as_str).unwrap_or("error");
@@ -287,18 +773,100 @@ fn run_qemu_inner(board: &Arc<Mutex<Board>>, elf: &Path) -> Result<(), String> {
             Some("READY") => set_status(board, "harness ready"),
             _ => {}
         }
-        if held
+        let exited = ctrl
+            .child
+            .lock()
+            .expect("child lock")
             .as_mut()
-            .is_some_and(|sim| matches!(sim.child.try_wait(), Ok(Some(_))))
-        {
+            .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_))));
+        if exited {
             break;
         }
     }
-    if let Some(sim) = held.as_mut() {
-        let _ = sim.child.kill();
-        let _ = sim.child.wait();
-    }
     Ok(())
+}
+
+/// Follows the can-host-candump log and appends each frame to the board.
+/// The log is closed when QEMU exits and the temporary directory goes away.
+fn tail_can(path: &Path, board: &Arc<Mutex<Board>>) {
+    let start = Instant::now();
+    let file = loop {
+        match std::fs::File::open(path) {
+            Ok(f) => break f,
+            Err(_) if start.elapsed() < Duration::from_secs(5) => {
+                thread::sleep(Duration::from_millis(50))
+            }
+            Err(_) => return,
+        }
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                if !path.exists() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok(_) if line.ends_with('\n') => {
+                if let Some(text) = candump_display(line.trim_end()) {
+                    let mut board = board.lock().expect("board lock");
+                    if board.can.len() >= CAN_LINES {
+                        board.can.drain(..CAN_LINES / 10);
+                    }
+                    board.can.push(text);
+                }
+                line.clear();
+            }
+            Ok(_) => thread::sleep(Duration::from_millis(5)),
+            Err(_) => return,
+        }
+    }
+}
+
+/// Turns a `candump -l` log line, `(1697535023.000000) can0 123#1122`, into
+/// the line `candump -ta can0` prints, `(1697535023.000000)  can0  123   [2]  11 22`.
+fn candump_display(log: &str) -> Option<String> {
+    let mut parts = log.split_whitespace();
+    let stamp = parts.next()?;
+    let iface = parts.next()?;
+    let frame = parts.next()?;
+    let (id, rest) = frame.split_once('#')?;
+    let id = format!("{id:>3}");
+    let id = if id.len() > 3 { format!("{id:>8}") } else { id };
+    if let Some(fd) = rest.strip_prefix('#') {
+        let data = fd.get(1..).unwrap_or("");
+        let bytes = hex_bytes(data)?;
+        return Some(format!(
+            "{stamp}  {iface}  {id}  [{:02}]  {}",
+            bytes.len(),
+            bytes.join(" ")
+        ));
+    }
+    if let Some(dlc) = rest.strip_prefix('R') {
+        let dlc = dlc.chars().next().and_then(|c| c.to_digit(16)).unwrap_or(0);
+        return Some(format!("{stamp}  {iface}  {id}   [{dlc}]  remote request"));
+    }
+    let bytes = hex_bytes(rest)?;
+    Some(format!(
+        "{stamp}  {iface}  {id}   [{}]  {}",
+        bytes.len(),
+        bytes.join(" ")
+    ))
+}
+
+fn hex_bytes(data: &str) -> Option<Vec<String>> {
+    let data: String = data.chars().filter(|c| *c != '.').collect();
+    if data.len() % 2 != 0 || !data.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(
+        data.as_bytes()
+            .chunks(2)
+            .map(|c| String::from_utf8_lossy(c).to_uppercase())
+            .collect(),
+    )
 }
 
 fn led_from_observe(msg: &Value) -> Option<(Channel, bool)> {
@@ -361,12 +929,15 @@ fn connect_unix(path: &Path) -> Result<UnixStream, String> {
     Err(format!("{}: {last}", path.display()))
 }
 
-fn qemu_failure(held: &mut Option<Sim>, log: &Mutex<String>, err: String) -> String {
+fn qemu_failure(ctrl: &Ctrl, log: &Mutex<String>, err: String) -> String {
     thread::sleep(Duration::from_millis(150));
     let line = log.lock().expect("qemu log").clone();
-    let dead = held
+    let dead = ctrl
+        .child
+        .lock()
+        .expect("child lock")
         .as_mut()
-        .and_then(|sim| sim.child.try_wait().ok().flatten())
+        .and_then(|child| child.try_wait().ok().flatten())
         .is_some();
     if dead && !line.is_empty() {
         line
@@ -393,5 +964,25 @@ mod tests {
         assert_eq!(led_from_observe(&off), Some((Channel::Blue, false)));
         let net = serde_json::json!({"type":"OBSERVE","id":"net:PA0","value":"high"});
         assert_eq!(led_from_observe(&net), None);
+    }
+
+    #[test]
+    fn candump_lines() {
+        assert_eq!(
+            candump_display("(1697535023.000000) can0 123#1122334455667788").as_deref(),
+            Some("(1697535023.000000)  can0  123   [8]  11 22 33 44 55 66 77 88")
+        );
+        assert_eq!(
+            candump_display("(1.000000) can0 12345678#").as_deref(),
+            Some("(1.000000)  can0  12345678   [0]  ")
+        );
+        assert_eq!(
+            candump_display("(1.000000) can0 7FF#R").as_deref(),
+            Some("(1.000000)  can0  7FF   [0]  remote request")
+        );
+        assert_eq!(
+            candump_display("(1.000000) can0 100##1aabb").as_deref(),
+            Some("(1.000000)  can0  100  [02]  AA BB")
+        );
     }
 }
