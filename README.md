@@ -10,6 +10,14 @@ blue channels), and exchange FlexCAN frames with host SocketCAN in a
 devkit-mpc5744p-sil Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf --can vcan0
 ```
 
+Give several ELFs to run one board per ELF, each in its own window with its
+own QEMU, all on the same CAN interface (`--record run.mf4` becomes
+`run_ECM1.mf4`, `run_ECM2.mf4`, ...):
+
+```bash
+devkit-mpc5744p-sil ECM1.elf ECM2.elf --can vcan0
+```
+
 Docs: https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/ (served from `docs/`).
 
 ## Recording signals

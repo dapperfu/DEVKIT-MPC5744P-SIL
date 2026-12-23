@@ -56,6 +56,15 @@ impl CanBind {
         }
     }
 
+    /// The `--can` value that selects this binding.
+    fn arg(&self) -> String {
+        match self {
+            CanBind::Off => "off".into(),
+            CanBind::Auto => "auto".into(),
+            CanBind::Iface(n) => n.clone(),
+        }
+    }
+
     /// The host interface to open, or why there is none.
     fn resolve(&self) -> Result<Option<String>, String> {
         match self {
@@ -218,14 +227,15 @@ mod tempfile_dir {
     }
 }
 
-const USAGE: &str = "usage: devkit-mpc5744p-sil [ELF] [--can auto|off|IFACE] [--record FILE.mf4|FILE.h5] [--serve ADDR]";
+const USAGE: &str = "usage: devkit-mpc5744p-sil [ELF...] [--can auto|off|IFACE] [--record FILE.mf4|FILE.h5] [--serve ADDR] [--gdb PORT] [--no-start]";
 
 fn main() -> eframe::Result {
-    let mut elf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf");
+    let mut elfs: Vec<PathBuf> = Vec::new();
     let mut can = CanBind::Auto;
     let mut record: Option<PathBuf> = None;
     let mut serve_addr: Option<String> = None;
+    let mut gdb: Option<u16> = None;
+    let mut autostart = true;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -243,6 +253,14 @@ fn main() -> eframe::Result {
                     std::process::exit(2);
                 }
             },
+            "--gdb" => match args.next().and_then(|v| v.parse().ok()) {
+                Some(p) => gdb = Some(p),
+                None => {
+                    eprintln!("--gdb needs a TCP port\n{USAGE}");
+                    std::process::exit(2);
+                }
+            },
+            "--no-start" => autostart = false,
             "--serve" => match args.next() {
                 Some(v) => serve_addr = Some(v),
                 None => {
@@ -258,9 +276,44 @@ fn main() -> eframe::Result {
                 eprintln!("unknown option {arg}\n{USAGE}");
                 std::process::exit(2);
             }
-            _ => elf = PathBuf::from(arg),
+            _ => elfs.push(PathBuf::from(arg)),
         }
     }
+    if elfs.is_empty() {
+        elfs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf"));
+    }
+    if elfs.len() > 1 && serve_addr.is_some() {
+        eprintln!("--serve takes one ELF; run one bridge per ELF on its own address");
+        std::process::exit(2);
+    }
+    // One board per ELF: each extra ELF runs as its own process (own window,
+    // own QEMU) on the same CAN binding; recordings get the ELF name appended.
+    let mut children = Vec::new();
+    if elfs.len() > 1 {
+        let exe = std::env::current_exe().expect("current exe");
+        for (k, extra) in elfs[1..].iter().enumerate() {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg(extra).arg("--can").arg(can.arg());
+            // Each board's gdbstub gets the next port.
+            if let Some(p) = gdb {
+                cmd.arg("--gdb").arg((p + 1 + k as u16).to_string());
+            }
+            if !autostart {
+                cmd.arg("--no-start");
+            }
+            if let Some(r) = &record {
+                cmd.arg("--record").arg(record_for(r, extra));
+            }
+            match cmd.spawn() {
+                Ok(c) => children.push(c),
+                Err(e) => eprintln!("{}: {e}", extra.display()),
+            }
+        }
+        record = record.map(|r| record_for(&r, &elfs[0]));
+    }
+    let elf = elfs.remove(0);
+    let peers = elfs;
     if let Some(addr) = serve_addr {
         if let Err(e) = serve::serve(&addr, elf, can) {
             eprintln!("--serve {addr}: {e}");
@@ -272,11 +325,27 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 720.0]),
         ..Default::default()
     };
-    eframe::run_native(
-        "DEVKIT-MPC5744P",
+    let title = format!("DEVKIT-MPC5744P - {}", elf.file_stem().unwrap_or_default().to_string_lossy());
+    let result = eframe::run_native(
+        &title,
         native,
-        Box::new(|cc| Ok(Box::new(View::new(cc, elf, can, record)))),
-    )
+        Box::new(|cc| Ok(Box::new(View::new(cc, elf, can, record, peers, gdb, autostart)))),
+    );
+    for mut c in children {
+        let _ = c.wait();
+    }
+    result
+}
+
+/// run.mf4 + ECM1.elf -> run_ECM1.mf4
+fn record_for(path: &Path, elf: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let tag = elf.file_stem().unwrap_or_default().to_string_lossy();
+    let mut name = format!("{stem}_{tag}");
+    if let Some(ext) = path.extension() {
+        name = format!("{name}.{}", ext.to_string_lossy());
+    }
+    path.with_file_name(name)
 }
 
 struct Session {
@@ -285,14 +354,25 @@ struct Session {
 }
 
 impl Session {
-    fn start(elf: PathBuf, can: CanBind) -> Self {
+    fn start(elf: PathBuf, can: CanBind, gdb: Option<u16>) -> Self {
         let board = Arc::new(Mutex::new(Board {
             status: format!("starting QEMU with {}", elf.display()),
             ..Default::default()
         }));
         let ctrl = Arc::new(Ctrl::new());
         let (b, c) = (Arc::clone(&board), Arc::clone(&ctrl));
-        thread::spawn(move || run_qemu(b, c, elf, can));
+        thread::spawn(move || run_qemu(b, c, elf, can, gdb));
+        Self { board, ctrl }
+    }
+
+    /// A session with no QEMU behind it, for a window opened with QEMU stopped.
+    fn stopped() -> Self {
+        let ctrl = Arc::new(Ctrl::new());
+        ctrl.update(|s| s.quit = true);
+        let board = Arc::new(Mutex::new(Board {
+            status: "QEMU stopped".into(),
+            ..Default::default()
+        }));
         Self { board, ctrl }
     }
 }
@@ -318,19 +398,51 @@ struct View {
     can_diff: bool,
     /// `--record`: recording starts with each session and is saved here on exit.
     record_to: Option<PathBuf>,
+    /// The other ELFs started with this one (their boards run in child processes).
+    peers: Vec<PathBuf>,
+    /// QEMU is started with its gdbstub on `gdb_port`.
+    gdb: bool,
+    gdb_port: u16,
 }
 
 impl View {
+    /// The .a2l files next to this window's ELF and its peers, in order.
+    fn a2l_files(&self) -> Vec<PathBuf> {
+        std::iter::once(&self.elf)
+            .chain(&self.peers)
+            .map(|e| e.with_extension("a2l"))
+            .filter(|a| a.is_file())
+            .collect()
+    }
+
+    /// Start xcp-client with one server connection per A2L.
+    fn launch_xcp(&self, a2ls: &[PathBuf]) {
+        let exe = std::env::var("XCP_CLIENT").unwrap_or_else(|_| "xcp-client".into());
+        let mut cmd = std::process::Command::new(&exe);
+        for a in a2ls {
+            cmd.arg("--a2l").arg(a);
+        }
+        if let Err(e) = cmd.spawn() {
+            self.session.board.lock().expect("board lock").status = format!("{exe}: {e}");
+        }
+    }
+
     fn load(&mut self, elf: PathBuf) {
         self.session.ctrl.shutdown();
         self.elf = elf.clone();
         self.save_cli_recording();
-        self.session = Session::start(elf, self.can_bind.clone());
+        self.session = Session::start(elf, self.can_bind.clone(), self.gdb.then_some(self.gdb_port));
         self.sent_pot = None;
         self.switches = [false; 2];
         if self.record_to.is_some() {
             self.start_recording();
         }
+    }
+
+    fn stop_qemu(&mut self) {
+        self.session.ctrl.shutdown();
+        self.save_cli_recording();
+        set_status(&self.session.board, "QEMU stopped");
     }
 
     fn start_recording(&self) {
@@ -460,6 +572,17 @@ impl View {
                         self.step();
                         ui.close();
                     }
+                    let a2ls = self.a2l_files();
+                    if !a2ls.is_empty() {
+                        ui.separator();
+                        let label = format!("Launch XCP client ({} A2L)", a2ls.len());
+                        if ui.button(label).on_hover_text(
+                            a2ls.iter().map(|a| a.display().to_string()).collect::<Vec<_>>().join("\n"),
+                        ).clicked() {
+                            self.launch_xcp(&a2ls);
+                            ui.close();
+                        }
+                    }
                 });
                 ui.menu_button("Record", |ui| {
                     let rec = self.recording();
@@ -546,6 +669,27 @@ impl View {
                     .clicked()
                 {
                     self.step();
+                }
+                ui.separator();
+                let alive = !self.session.ctrl.quitting();
+                if alive {
+                    if ui.button("⏏ Stop QEMU").on_hover_text("Kill QEMU").clicked() {
+                        self.stop_qemu();
+                    }
+                } else if ui.button("⏻ Start QEMU").on_hover_text("Start QEMU with the loaded ELF").clicked() {
+                    self.load(self.elf.clone());
+                }
+                let gdb_toggled = ui
+                    .checkbox(&mut self.gdb, "GDB server")
+                    .on_hover_text(format!("Start QEMU with its gdbstub: target remote :{}", self.gdb_port))
+                    .changed();
+                ui.add_enabled(
+                    !self.gdb,
+                    egui::DragValue::new(&mut self.gdb_port).range(1024..=65535),
+                );
+                // The gdbstub is a QEMU option: a running QEMU restarts to take it.
+                if gdb_toggled && alive {
+                    self.load(self.elf.clone());
                 }
                 ui.separator();
                 ui.monospace(format!("t = {:.3} ms", t as f64 / 1e6));
@@ -668,6 +812,9 @@ impl View {
         elf: PathBuf,
         can: CanBind,
         record_to: Option<PathBuf>,
+        peers: Vec<PathBuf>,
+        gdb: Option<u16>,
+        autostart: bool,
     ) -> Self {
         let image = image::load_from_memory(BOARD_JPEG).expect("board jpeg");
         let rgba = image.to_rgba8();
@@ -677,7 +824,11 @@ impl View {
             cc.egui_ctx
                 .load_texture("devkit-mpc5744p", color, egui::TextureOptions::LINEAR);
         let view = Self {
-            session: Session::start(elf.clone(), can.clone()),
+            session: if autostart {
+                Session::start(elf.clone(), can.clone(), gdb)
+            } else {
+                Session::stopped()
+            },
             elf,
             can_custom: match &can {
                 CanBind::Iface(i) => i.clone(),
@@ -694,8 +845,11 @@ impl View {
             sent_pot: None,
             switches: [false; 2],
             record_to,
+            peers,
+            gdb: gdb.is_some(),
+            gdb_port: gdb.unwrap_or(1234),
         };
-        if view.record_to.is_some() {
+        if autostart && view.record_to.is_some() {
             view.start_recording();
         }
         view
@@ -856,8 +1010,8 @@ fn paint_channel(ui: &egui::Ui, center: egui::Pos2, radius: f32, on: bool, color
     ui.painter().circle_filled(center, radius, color);
 }
 
-fn run_qemu(board: Arc<Mutex<Board>>, ctrl: Arc<Ctrl>, elf: PathBuf, can: CanBind) {
-    let result = run_qemu_inner(&board, &ctrl, &elf, &can);
+fn run_qemu(board: Arc<Mutex<Board>>, ctrl: Arc<Ctrl>, elf: PathBuf, can: CanBind, gdb: Option<u16>) {
+    let result = run_qemu_inner(&board, &ctrl, &elf, &can, gdb);
     if !ctrl.quitting() {
         match result {
             Err(err) => set_status(&board, err),
@@ -872,6 +1026,7 @@ fn run_qemu_inner(
     ctrl: &Ctrl,
     elf: &Path,
     can: &CanBind,
+    gdb: Option<u16>,
 ) -> Result<(), String> {
     let qemu = qemu_path();
     if !qemu.is_file() {
@@ -904,6 +1059,9 @@ fn run_qemu_inner(
             "-object",
             &format!("can-host-socketcan,id=canhost0,if={i},canbus=canbus0"),
         ]);
+    }
+    if let Some(port) = gdb {
+        cmd.args(["-gdb", &format!("tcp::{port}")]);
     }
     let mut child = cmd
         .args([
