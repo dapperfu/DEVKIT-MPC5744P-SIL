@@ -34,6 +34,25 @@
   emulated e200z4 core under QEMU, and watch the RGB LED, poke the pot and buttons, and exchange CAN frames with
   your host — before the board ever leaves its box.</p>
 
+<!-- Sister projects: keep in step across all three repositories. -->
+<style>
+.sisters{max-width:1100px;margin:32px auto;padding:20px 24px;border:1px solid rgba(255,255,255,.12);border-radius:12px;background:rgba(255,255,255,.03);font:15px/1.55 system-ui,sans-serif;color:inherit}
+.sisters h2{margin:0 0 4px;font-size:1.25rem;border:0;padding:0}
+.sisters .sub{opacity:.75;margin:0 0 14px}
+.sisters .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+.sisters .card2{padding:12px 14px;border:1px solid rgba(255,255,255,.1);border-radius:8px}
+.sisters .card2.here{border-color:#4fa3ff;background:rgba(79,163,255,.08)}
+.sisters .role{font-size:.75rem;text-transform:uppercase;letter-spacing:.08em;opacity:.7}
+.sisters .card2 a{font-weight:600}
+.sisters .flow{margin:14px 0 0;opacity:.85;font-family:ui-monospace,monospace;font-size:.85rem}
+</style>
+<section class="sisters" id="sister-projects">
+<h2>Part of the MPC5744P simulation stack</h2>
+<p class="sub">Three repositories run one unmodified firmware ELF on a desktop. This page covers <strong>DEVKIT-MPC5744P-SIL</strong>. The other two are linked below.</p>
+<div class="grid"><div class="card2"><div class="role">The emulator (the driver)</div><a href="https://dapperfu.github.io/qemu-powerpc-e200-eabi/">qemu-powerpc-e200-eabi</a><p style="margin:6px 0">A QEMU fork that models the e200z4 core, VLE and the MPC5744P / DEVKIT board, and maps its FlexCAN controllers straight onto Linux SocketCAN.</p><small><a href="https://github.com/dapperfu/qemu-powerpc-e200-eabi">source</a> · <a href="https://dapperfu.github.io/qemu-powerpc-e200-eabi/">docs</a></small></div><div class="card2"><div class="role">The SIL harness</div><a href="https://dapperfu.github.io/qemu-eabivle-sil/">qemu-eabivle-sil</a><p style="margin:6px 0">An abstract HIL in software: it tests CAN, ADC, GPIO, PIT, PWM, UART/LIN and more through the board's pins, and benchmarks the emulator by running all of the Examples.</p><small><a href="https://github.com/dapperfu/qemu-eabivle-sil">source</a> · <a href="https://dapperfu.github.io/qemu-eabivle-sil/">docs</a></small></div><div class="card2 here"><div class="role">The board GUI · you are here</div><a href="https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/">DEVKIT-MPC5744P-SIL</a><p style="margin:6px 0">A Rust desktop view of the DEVKIT with a pot slider, two user buttons and three LEDs, plus FlexCAN bridged to SocketCAN with a candump-style frame list.</p><small><a href="https://github.com/dapperfu/DEVKIT-MPC5744P-SIL">source</a> · <a href="https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/">docs</a></small></div></div>
+<p class="flow">firmware.elf → qemu-powerpc-e200-eabi (CPU + board) ⇄ sil=&lt;socket&gt; ⇄ qemu-eabivle-sil (tests, benchmarks) / DEVKIT-MPC5744P-SIL (GUI) · canbus0 ⇄ SocketCAN (can0 / vcan0)</p>
+</section>
+
   <figure>
     <img src="img/board-running.png" alt="Board view running Hello_World_FreeRTOS with D7 lit red">
     <figcaption>Hello_World_FreeRTOS.elf running in strict lockstep. D7 (right of the MCU, beside SW2) is lit red by the firmware's red task.</figcaption>
