@@ -844,7 +844,8 @@ fn run_qemu_inner(
     let sil = connect_unix(&sil_path)?;
     let reader = BufReader::new(sil.try_clone().map_err(|e| e.to_string())?);
     *ctrl.sil.lock().expect("sil lock") = Some((sil, 0));
-    ctrl.send(json!({
+    let hello = |count: Vec<String>| {
+        ctrl.send(json!({
             "type": "HELLO",
             "version": 2,
             "board": "DEVKIT-MPC5744P",
@@ -853,11 +854,41 @@ fn run_qemu_inner(
             "map_hash": hash,
             "mode": "lockstep",
             "quantum_ns": 1_000_000,
-            "observe": "events"
-    }))?;
+            "observe": "events",
+            "count": count
+        }))
+    };
+    // Pad nets are counted, one COUNT per quantum, instead of one OBSERVE
+    // per edge: a 100 kHz PWM pad is 200,000 OBSERVE messages a second and
+    // the window reads only the led: events. READY names the pad nets, so
+    // the first HELLO counts nothing and the second counts every pad net.
+    let mut lines = reader.lines();
+    // Each HELLO answers READY and then SYNCs afresh, so everything up to
+    // the second READY, the first session's SYNC among it, is dropped.
+    let mut until_ready = || -> Result<Value, String> {
+        loop {
+            let line = lines
+                .next()
+                .ok_or("harness closed before READY")?
+                .map_err(|e| e.to_string())?;
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            match msg.get("type").and_then(Value::as_str) {
+                Some("READY") => return Ok(msg),
+                Some("ERROR") => return Err(format!("HELLO: {line}")),
+                _ => {}
+            }
+        }
+    };
+    hello(Vec::new())?;
+    let ready = until_ready()?;
+    hello(pad_nets(&ready))?;
+    until_ready()?;
+    set_status(board, "harness ready");
 
     let mut origin: Option<(u64, Instant)> = None;
-    for line in reader.lines() {
+    for line in lines {
         let line = line.map_err(|e| e.to_string())?;
         let msg: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
@@ -1027,6 +1058,18 @@ fn led_from_observe(msg: &Value) -> Option<(Channel, bool)> {
     Some((channel, on))
 }
 
+/// The board nets on MCU pads, from READY's `pads` list.
+fn pad_nets(ready: &Value) -> Vec<String> {
+    ready
+        .get("pads")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.get("net").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
 fn map_hash(mut qmp: UnixStream) -> Result<String, String> {
     let mut reader = BufReader::new(qmp.try_clone().map_err(|e| e.to_string())?);
     let mut line = String::new();
@@ -1097,6 +1140,14 @@ fn set_status(board: &Arc<Mutex<Board>>, status: impl Into<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pad_nets_from_ready() {
+        let ready = serde_json::json!({"type":"READY","pads":[
+            {"pad":"PA11","net":"PA11"},{"pad":"PC12","net":"D7_RED"},{"pad":"PB0"}]});
+        assert_eq!(pad_nets(&ready), vec!["PA11", "D7_RED"]);
+        assert!(pad_nets(&serde_json::json!({"type":"READY"})).is_empty());
+    }
 
     #[test]
     fn observe_on_and_off() {
