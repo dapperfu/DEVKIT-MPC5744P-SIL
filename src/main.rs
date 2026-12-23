@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+mod record;
+use record::{Recording, Sample};
+
 /// The e200 fork's emulator. The fork builds the DEVKIT boards into the
 /// e200-softmmu target only, and the installed toolchain's qemu-system-ppc
 /// predates its XOSC, PLLDIG and MC_ME models. E200_QEMU overrides the path.
@@ -94,6 +97,11 @@ struct Board {
     t: u64,
     /// CAN frames in the `candump -ta` display format.
     can: Vec<String>,
+    /// Inputs as last driven, for the recorder.
+    sw: [bool; 2],
+    rv1: u16,
+    /// Samples taken at each SYNC while recording.
+    rec: Option<Recording>,
 }
 
 /// Run control for one QEMU session, shared by the window and the harness thread.
@@ -206,17 +214,25 @@ mod tempfile_dir {
     }
 }
 
-const USAGE: &str = "usage: devkit-mpc5744p-sil [ELF] [--can auto|off|IFACE]";
+const USAGE: &str = "usage: devkit-mpc5744p-sil [ELF] [--can auto|off|IFACE] [--record FILE.mf4|FILE.h5]";
 
 fn main() -> eframe::Result {
     let mut elf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf");
     let mut can = CanBind::Auto;
+    let mut record: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--can" => match args.next() {
                 Some(v) => can = CanBind::parse(&v),
+                None => {
+                    eprintln!("{USAGE}");
+                    std::process::exit(2);
+                }
+            },
+            "--record" => match args.next() {
+                Some(v) => record = Some(PathBuf::from(v)),
                 None => {
                     eprintln!("{USAGE}");
                     std::process::exit(2);
@@ -240,7 +256,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "DEVKIT-MPC5744P",
         native,
-        Box::new(|cc| Ok(Box::new(View::new(cc, elf, can)))),
+        Box::new(|cc| Ok(Box::new(View::new(cc, elf, can, record)))),
     )
 }
 
@@ -275,15 +291,75 @@ struct View {
     show_can: bool,
     /// The CAN view floats in its own window instead of sitting under the board.
     can_popped: bool,
+    /// `--record`: recording starts with each session and is saved here on exit.
+    record_to: Option<PathBuf>,
 }
 
 impl View {
     fn load(&mut self, elf: PathBuf) {
         self.session.ctrl.shutdown();
         self.elf = elf.clone();
+        self.save_cli_recording();
         self.session = Session::start(elf, self.can_bind.clone());
         self.sent_pot = None;
         self.switches = [false; 2];
+        if self.record_to.is_some() {
+            self.start_recording();
+        }
+    }
+
+    fn start_recording(&self) {
+        let mut board = self.session.board.lock().expect("board lock");
+        board.rec = Some(Recording::new(self.elf.display().to_string()));
+        board.status = "recording".into();
+    }
+
+    /// Stops recording and returns what was recorded.
+    fn take_recording(&self) -> Option<Recording> {
+        self.session.board.lock().expect("board lock").rec.take()
+    }
+
+    fn save_recording(&self, rec: &Recording, path: &Path) {
+        let status = match rec.save(path) {
+            Ok(()) => format!("saved {} samples to {}", rec.samples.len(), path.display()),
+            Err(e) => format!("could not save recording: {e}"),
+        };
+        eprintln!("{status}");
+        set_status(&self.session.board, status);
+    }
+
+    fn save_cli_recording(&self) {
+        if let (Some(path), Some(rec)) = (&self.record_to, self.take_recording()) {
+            self.save_recording(&rec, path);
+        }
+    }
+
+    /// Stops the recording and asks where to save it.
+    fn save_recording_as(&self) {
+        let Some(rec) = self.take_recording() else {
+            return;
+        };
+        let stem = self
+            .elf
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "recording".into());
+        let path = rfd::FileDialog::new()
+            .set_title("Save recording")
+            .set_file_name(format!("{stem}.mf4"))
+            .add_filter("MDF4", &["mf4"])
+            .add_filter("HDF5", &["h5", "hdf5"])
+            .save_file();
+        match path {
+            Some(path) => self.save_recording(&rec, &path),
+            // Cancelled: keep the samples so they can be saved later.
+            None => self.session.board.lock().expect("board lock").rec = Some(rec),
+        }
+    }
+
+    fn recording(&self) -> Option<usize> {
+        let board = self.session.board.lock().expect("board lock");
+        board.rec.as_ref().map(|r| r.samples.len())
     }
 
     /// RV1 and the user switches SW1/SW2, driven through the harness.
@@ -300,6 +376,7 @@ impl View {
                     let now = button.is_pointer_button_down_on();
                     if now != *pressed {
                         *pressed = now;
+                        self.session.board.lock().expect("board lock").sw[i] = now;
                         self.session
                             .ctrl
                             .drive(&format!("part:SW{}", i + 1), u32::from(now));
@@ -310,6 +387,7 @@ impl View {
         let connected = self.session.ctrl.sil.lock().expect("sil lock").is_some();
         if connected && self.sent_pot != Some(self.pot) {
             self.session.ctrl.drive("part:RV1", self.pot);
+            self.session.board.lock().expect("board lock").rv1 = self.pot as u16;
             self.sent_pot = Some(self.pot);
         }
     }
@@ -356,6 +434,32 @@ impl View {
                         .clicked()
                     {
                         self.step();
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Record", |ui| {
+                    let rec = self.recording();
+                    if ui
+                        .add_enabled(rec.is_none(), egui::Button::new("Start recording"))
+                        .on_hover_text("Sample D7, SW1, SW2 and RV1 at every 1 ms SYNC")
+                        .clicked()
+                    {
+                        self.start_recording();
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(rec.is_some(), egui::Button::new("Stop and save…"))
+                        .on_hover_text("Save as .mf4 (MDF4) or .h5 (HDF5)")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.save_recording_as();
+                    }
+                    if ui
+                        .add_enabled(rec.is_some(), egui::Button::new("Discard"))
+                        .clicked()
+                    {
+                        self.take_recording();
                         ui.close();
                     }
                 });
@@ -429,6 +533,10 @@ impl View {
                     .unwrap_or_default();
                 ui.label(name);
                 ui.separator();
+                if let Some(n) = self.recording() {
+                    ui.colored_label(egui::Color32::from_rgb(220, 40, 40), format!("● REC {n}"));
+                    ui.separator();
+                }
                 match self.can_bind.resolve() {
                     Ok(Some(i)) => ui.label(format!("CAN ⇄ {i}")),
                     Ok(None) => ui.weak("CAN not bound"),
@@ -497,7 +605,12 @@ impl View {
             });
     }
 
-    fn new(cc: &eframe::CreationContext<'_>, elf: PathBuf, can: CanBind) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        elf: PathBuf,
+        can: CanBind,
+        record_to: Option<PathBuf>,
+    ) -> Self {
         let image = image::load_from_memory(BOARD_JPEG).expect("board jpeg");
         let rgba = image.to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
@@ -505,7 +618,7 @@ impl View {
         let texture =
             cc.egui_ctx
                 .load_texture("devkit-mpc5744p", color, egui::TextureOptions::LINEAR);
-        Self {
+        let view = Self {
             session: Session::start(elf.clone(), can.clone()),
             elf,
             can_custom: match &can {
@@ -519,7 +632,12 @@ impl View {
             pot: 2048,
             sent_pot: None,
             switches: [false; 2],
+            record_to,
+        };
+        if view.record_to.is_some() {
+            view.start_recording();
         }
+        view
     }
 }
 
@@ -588,6 +706,7 @@ impl eframe::App for View {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.session.ctrl.shutdown();
+        self.save_cli_recording();
     }
 }
 
@@ -599,7 +718,7 @@ impl Board {
             blue: self.blue,
             status: self.status.clone(),
             t: self.t,
-            can: Vec::new(),
+            ..Default::default()
         }
     }
 }
@@ -758,7 +877,22 @@ fn run_qemu_inner(
             }
             Some("SYNC") => {
                 let t = msg.get("t").and_then(Value::as_u64).unwrap_or(0);
-                board.lock().expect("board lock").t = t;
+                {
+                    let mut b = board.lock().expect("board lock");
+                    b.t = t;
+                    let sample = Sample {
+                        t,
+                        red: b.red,
+                        green: b.green,
+                        blue: b.blue,
+                        sw1: b.sw[0],
+                        sw2: b.sw[1],
+                        rv1: b.rv1,
+                    };
+                    if let Some(rec) = b.rec.as_mut() {
+                        rec.samples.push(sample);
+                    }
+                }
                 match ctrl.wait_turn() {
                     None => break,
                     // Real-time pacing starts over after a stop.

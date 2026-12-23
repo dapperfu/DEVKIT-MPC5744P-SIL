@@ -12,6 +12,30 @@ devkit-mpc5744p-sil Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf --can vcan0
 
 Docs: https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/ (served from `docs/`).
 
+## Recording signals
+
+**Record → Start recording** takes one sample at every 1 ms lockstep SYNC:
+`D7_red`, `D7_green`, `D7_blue`, `SW1`, `SW2` and `RV1`, against a `time`
+master channel in seconds of virtual time. **Stop and save…** writes an ASAM
+MDF 4.10 file (`.mf4`) or an HDF5 file (`.h5`), depending on the extension you choose.
+`--record FILE` starts recording at launch and saves to FILE on exit.
+
+```bash
+devkit-mpc5744p-sil Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf --record run.mf4
+```
+
+```python
+from asammdf import MDF
+df = MDF("run.mf4").to_dataframe()
+
+import h5py
+with h5py.File("run.h5") as f:
+    t, red = f["signals/time"][:], f["signals/D7_red"][:]
+```
+
+The HDF5 library is built statically by the `hdf5-metno` crate (CMake and a C
+compiler are needed for the first build).
+
 ## Screenshots
 
 `Hello_World_FreeRTOS.elf` running in real-time lockstep. Its three tasks
