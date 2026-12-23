@@ -33,6 +33,22 @@ const BOARD_JPEG: &[u8] = include_bytes!("../assets/devkit-mpc5744p.jpg");
 const D7_X: f32 = 0.884;
 const D7_Y: f32 = 0.501;
 
+/// LEDs plugged into header J1 (Rev E), as in the Blink5 example: anode on
+/// J1-04..J1-12, cathode on J1-16 (PB6). Each entry is the pad's net, the
+/// pin, the pad's center on the photograph (fractions of width and height)
+/// and the LED colour. J1 is the 2x8 header at the top middle; the even pins
+/// run along its top row, J1-02 on the right and J1-16 on the left, 15.7 px
+/// apart on the 746 px photograph, so the LEDs sit one per pad, side by side.
+const J1_LEDS: [(&str, &str, f32, f32, [u8; 3]); 5] = [
+    ("PA4", "J1-04", 430.3 / 746.0, 41.0 / 405.0, [220, 30, 30]),
+    ("PA5", "J1-06", 414.6 / 746.0, 41.0 / 405.0, [255, 140, 0]),
+    ("PA6", "J1-08", 398.9 / 746.0, 41.0 / 405.0, [240, 210, 0]),
+    ("PA7", "J1-10", 383.2 / 746.0, 41.0 / 405.0, [30, 200, 50]),
+    ("PA8", "J1-12", 367.5 / 746.0, 41.0 / 405.0, [40, 90, 230]),
+];
+/// The common return of the J1 LEDs, J1-16.
+const J1_RETURN: &str = "PB6";
+
 /// Lines the CAN window keeps before it drops the oldest.
 const CAN_LINES: usize = 5000;
 
@@ -103,6 +119,9 @@ struct Board {
     red: bool,
     green: bool,
     blue: bool,
+    /// J1 LED pads high, in J1_LEDS order, and PB6 driven low.
+    j1: [bool; 5],
+    j1_return_low: bool,
     status: String,
     /// Virtual time of the last SYNC, in ns.
     t: u64,
@@ -920,6 +939,32 @@ impl eframe::App for View {
                 board.blue,
                 egui::Color32::from_rgb(40, 80, 230),
             );
+            // One LED per J1 pad, a little under half the pin pitch wide so
+            // neighbours never overlap. Lit when its pad is high and PB6 low.
+            let pitch = rect.width() * 15.7 / 746.0;
+            for (i, (_, _, x, y, c)) in J1_LEDS.iter().enumerate() {
+                let center = rect.min + rect.size() * egui::vec2(*x, *y);
+                let on = board.j1[i] && board.j1_return_low;
+                ui.painter().circle_stroke(
+                    center,
+                    pitch * 0.45,
+                    egui::Stroke::new(1.0, egui::Color32::WHITE),
+                );
+                paint_channel(
+                    ui,
+                    center,
+                    pitch * 0.42,
+                    on,
+                    egui::Color32::from_rgb(c[0], c[1], c[2]),
+                );
+                if on {
+                    ui.painter().circle_filled(
+                        center,
+                        pitch * 0.7,
+                        egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 60),
+                    );
+                }
+            }
         });
     }
 
@@ -935,6 +980,8 @@ impl Board {
             red: self.red,
             green: self.green,
             blue: self.blue,
+            j1: self.j1,
+            j1_return_low: self.j1_return_low,
             status: self.status.clone(),
             t: self.t,
             ..Default::default()
@@ -1165,7 +1212,14 @@ fn run_qemu_inner(
     };
     hello(Vec::new())?;
     let ready = until_ready()?;
-    hello(pad_nets(&ready))?;
+    // The J1 LED pads and their return are observed, not counted: they
+    // change at most 64 times a second.
+    hello(
+        pad_nets(&ready)
+            .into_iter()
+            .filter(|n| n != J1_RETURN && !J1_LEDS.iter().any(|l| l.0 == n))
+            .collect(),
+    )?;
     until_ready()?;
     set_status(board, "harness ready");
 
@@ -1186,6 +1240,13 @@ fn run_qemu_inner(
                         Channel::Blue => board.blue = on,
                     }
                     board.status = "Hello_World_FreeRTOS".to_string();
+                } else if let Some((net, high)) = net_from_observe(&msg) {
+                    let mut board = board.lock().expect("board lock");
+                    if net == J1_RETURN {
+                        board.j1_return_low = !high;
+                    } else if let Some(i) = J1_LEDS.iter().position(|l| l.0 == net) {
+                        board.j1[i] = high;
+                    }
                 }
             }
             Some("SYNC") => {
@@ -1346,6 +1407,20 @@ fn led_from_observe(msg: &Value) -> Option<(Channel, bool)> {
     Some((channel, on))
 }
 
+/// A net's level from an OBSERVE of `net:NAME`: the name and whether it is high.
+fn net_from_observe(msg: &Value) -> Option<(&str, bool)> {
+    let net = msg
+        .get("id")
+        .and_then(Value::as_str)?
+        .strip_prefix("net:")?;
+    let high = match msg.get("value").and_then(Value::as_str)? {
+        "high" => true,
+        "low" => false,
+        _ => return None,
+    };
+    Some((net, high))
+}
+
 /// The board nets on MCU pads, from READY's `pads` list.
 fn pad_nets(ready: &Value) -> Vec<String> {
     ready
@@ -1445,6 +1520,11 @@ mod tests {
         assert_eq!(led_from_observe(&off), Some((Channel::Blue, false)));
         let net = serde_json::json!({"type":"OBSERVE","id":"net:PA0","value":"high"});
         assert_eq!(led_from_observe(&net), None);
+        assert_eq!(net_from_observe(&net), Some(("PA0", true)));
+        let low = serde_json::json!({"type":"OBSERVE","id":"net:PB6","value":"low"});
+        assert_eq!(net_from_observe(&low), Some(("PB6", false)));
+        let float = serde_json::json!({"type":"OBSERVE","id":"net:PE7","value":"float"});
+        assert_eq!(net_from_observe(&float), None);
     }
 
     #[test]
