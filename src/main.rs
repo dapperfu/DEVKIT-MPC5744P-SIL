@@ -12,7 +12,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-const QEMU: &str = "/opt/e200-toolchain/bin/qemu-system-ppc";
+/// The e200 fork's emulator. The fork builds the DEVKIT boards into the
+/// e200-softmmu target only, and the installed toolchain's qemu-system-ppc
+/// predates its XOSC, PLLDIG and MC_ME models. E200_QEMU overrides the path.
+const QEMU_DEFAULT: &str = "/projects/qemu/qemu-powerpc-e200-eabi/build/qemu-system-e200";
+
+fn qemu_path() -> PathBuf {
+    std::env::var_os("E200_QEMU").map_or_else(|| PathBuf::from(QEMU_DEFAULT), PathBuf::from)
+}
 const BOARD_JPEG: &[u8] = include_bytes!("../assets/devkit-mpc5744p.jpg");
 
 /// Center of D7 on the photograph, as a fraction of the image width and height.
@@ -623,8 +630,9 @@ fn run_qemu_inner(
     elf: &Path,
     can: &CanBind,
 ) -> Result<(), String> {
-    if !Path::new(QEMU).is_file() {
-        return Err(format!("QEMU is not at {QEMU}"));
+    let qemu = qemu_path();
+    if !qemu.is_file() {
+        return Err(format!("QEMU is not at {} (set E200_QEMU)", qemu.display()));
     }
     if !elf.is_file() {
         return Err(format!("ELF is not at {}", elf.display()));
@@ -645,7 +653,7 @@ fn run_qemu_inner(
         Ok(None) => (None, String::new()),
         Err(e) => (None, e),
     };
-    let mut cmd = Command::new(QEMU);
+    let mut cmd = Command::new(&qemu);
     cmd.args(["-object", "can-bus,id=canbus0"]);
     // The host backends must come after the bus they link to.
     if let Some(i) = &host_if {
@@ -681,7 +689,7 @@ fn run_qemu_inner(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("could not start {QEMU}: {e}"))?;
+        .map_err(|e| format!("could not start {}: {e}", qemu.display()))?;
 
     let stderr = child.stderr.take();
     let qemu_log = Arc::new(Mutex::new(String::new()));
