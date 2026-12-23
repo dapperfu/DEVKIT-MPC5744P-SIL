@@ -1,6 +1,8 @@
 BIN := devkit-mpc5744p-sil
 PREFIX ?= $(HOME)/.local
 BINDIR := $(PREFIX)/bin
+# cargo install puts trunk in ~/.cargo/bin, which is not always on PATH.
+TRUNK ?= $(shell command -v trunk 2>/dev/null || echo $(HOME)/.cargo/bin/trunk)
 
 .PHONY: all build web install uninstall clean
 
@@ -12,7 +14,8 @@ build:
 
 # Browser board view into docs/sil/ (needs: rustup target add wasm32-unknown-unknown; cargo install trunk)
 web:
-	cd docs/wasm && trunk build --release
+	@test -x "$(TRUNK)" || { echo "trunk not found: run 'cargo install trunk --locked' or set TRUNK=/path/to/trunk"; exit 1; }
+	cd docs/wasm && "$(TRUNK)" build --release
 
 install: build
 	install -Dm755 $(BIN) $(BINDIR)/$(BIN)
