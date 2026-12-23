@@ -36,6 +36,25 @@ with h5py.File("run.h5") as f:
 The HDF5 library is built statically by the `hdf5-metno` crate (CMake and a C
 compiler are needed for the first build).
 
+## Running from the web
+
+The board view also builds to WebAssembly ([docs/wasm](docs/wasm)) and is published at `docs/sil/`.
+A browser can't start QEMU, so QEMU and the harness lockstep run on a host under the bridge,
+and the page talks to it over WebSocket:
+
+```bash
+devkit-mpc5744p-sil Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf --serve 127.0.0.1:8765
+```
+
+Then open `sil/` on the Pages site (or `docs/sil/index.html` served locally). It connects to
+`ws://localhost:8765`; add `?bridge=ws://HOST:PORT` to point it at another host. The page has
+Run/Stop/Step, the SW1/SW2 toggles, RV1 and the CAN log. To rebuild it:
+
+```bash
+rustup target add wasm32-unknown-unknown && cargo install trunk
+make web
+```
+
 ## Screenshots
 
 `Hello_World_FreeRTOS.elf` running in real-time lockstep. Its three tasks

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 mod record;
+mod serve;
 use record::{Recording, Sample};
 
 /// The e200 fork's emulator. The fork builds the DEVKIT boards into the
@@ -214,13 +215,14 @@ mod tempfile_dir {
     }
 }
 
-const USAGE: &str = "usage: devkit-mpc5744p-sil [ELF] [--can auto|off|IFACE] [--record FILE.mf4|FILE.h5]";
+const USAGE: &str = "usage: devkit-mpc5744p-sil [ELF] [--can auto|off|IFACE] [--record FILE.mf4|FILE.h5] [--serve ADDR]";
 
 fn main() -> eframe::Result {
     let mut elf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf");
     let mut can = CanBind::Auto;
     let mut record: Option<PathBuf> = None;
+    let mut serve_addr: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -238,6 +240,13 @@ fn main() -> eframe::Result {
                     std::process::exit(2);
                 }
             },
+            "--serve" => match args.next() {
+                Some(v) => serve_addr = Some(v),
+                None => {
+                    eprintln!("{USAGE}");
+                    std::process::exit(2);
+                }
+            },
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -248,6 +257,13 @@ fn main() -> eframe::Result {
             }
             _ => elf = PathBuf::from(arg),
         }
+    }
+    if let Some(addr) = serve_addr {
+        if let Err(e) = serve::serve(&addr, elf, can) {
+            eprintln!("--serve {addr}: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
     }
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 720.0]),
@@ -370,10 +386,9 @@ impl View {
                 ui.add(egui::Slider::new(&mut self.pot, 0..=4095).text("travel"));
                 ui.separator();
                 for (i, pressed) in self.switches.iter_mut().enumerate() {
-                    let button = ui
-                        .add(egui::Button::new(format!("SW{}", i + 1)).selected(*pressed))
-                        .on_hover_text("Pressed while the mouse button is held");
-                    let now = button.is_pointer_button_down_on();
+                    let mut now = *pressed;
+                    ui.toggle_value(&mut now, format!("SW{}", i + 1))
+                        .on_hover_text("Click to press and hold; click again to release");
                     if now != *pressed {
                         *pressed = now;
                         self.session.board.lock().expect("board lock").sw[i] = now;

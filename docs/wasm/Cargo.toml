@@ -1,0 +1,23 @@
+[package]
+name = "devkit-mpc5744p-sil-web"
+version = "0.1.0"
+edition = "2021"
+description = "DEVKIT-MPC5744P board view in the browser, driven by `devkit-mpc5744p-sil --serve`."
+publish = false
+
+# Built on its own, not as part of the native crate.
+[workspace]
+
+[dependencies]
+eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "web_screen_reader"] }
+egui = "0.33"
+ewebsock = "0.8"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+serde_json = "1"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Location", "Document", "HtmlCanvasElement"] }
+log = "0.4"
+
+[profile.release]
+opt-level = "s"
+lto = true

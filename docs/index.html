@@ -63,7 +63,7 @@
     <tr><th>Board part</th><th>In the view</th><th>Harness id</th></tr>
     <tr><td>RGB LED D7 (PC11 / PC12 / PC13)</td><td>Painted over the photo as the firmware drives the pins</td><td><code>led:D7-red</code>, <code>-green</code>, <code>-blue</code></td></tr>
     <tr><td>Potentiometer RV1</td><td>Slider, 0–4095 ADC counts</td><td><code>part:RV1</code></td></tr>
-    <tr><td>User buttons SW1, SW2</td><td>Pressed while the mouse button is held</td><td><code>part:SW1</code>, <code>part:SW2</code></td></tr>
+    <tr><td>User buttons SW1, SW2</td><td>Toggle switches: click to press and hold, click again to release</td><td><code>part:SW1</code>, <code>part:SW2</code></td></tr>
     <tr><td>FlexCAN</td><td>Bridged to host socketcan; frames listed in <code>candump -ta</code> form, dockable or popped out</td><td><code>can0</code> / <code>vcan0</code> / any interface</td></tr>
   </table>
 
@@ -119,6 +119,12 @@ cansend vcan0 123#0102030405060708</code></pre></li>
 <pre><code>make install          # builds and installs to ~/.local/bin
 devkit-mpc5744p-sil [ELF] [--can auto|off|IFACE]</code></pre>
   <p><code>--can auto</code> (the default) binds <code>can0</code> if present, else <code>vcan0</code>; <code>off</code> runs without a bus.</p>
+
+  <h2>Run it from the web</h2>
+  <p>The board view also runs in the browser. QEMU still runs on a host, under the bridge:</p>
+  <pre><code>devkit-mpc5744p-sil Hello_World_FreeRTOS.elf --serve 127.0.0.1:8765</code></pre>
+  <p>Then open <a href="sil/">the web SIL</a>. It connects to <code>ws://localhost:8765</code>;
+  add <code>?bridge=ws://HOST:PORT</code> to use another host.</p>
 
   <h2>How it works</h2>
   <p>QEMU runs the core with <code>-icount</code> for deterministic instruction timing and talks to the view over a

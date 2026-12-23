@@ -1,0 +1,5 @@
+[build]
+target = "index.html"
+dist = "../sil"
+# The Pages site serves this from /<repo>/sil/, so keep asset URLs relative.
+public_url = "./"
