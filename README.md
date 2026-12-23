@@ -12,6 +12,21 @@ devkit-mpc5744p-sil Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf --can vcan0
 
 Docs: https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/ (served from `docs/`).
 
+## Screenshots
+
+`Hello_World_FreeRTOS.elf` running in real-time lockstep. Its three tasks
+toggle red every 1000 ms, green every 500 ms and blue every 250 ms:
+
+![Board view with all three D7 colours on](docs/img/helloworld-all-on.png)
+
+<img src="docs/img/helloworld-d7.gif" alt="D7 cycling through colour combinations" width="300">
+
+![D7 states: red, red+green, green, green+blue, all three, red+blue, off](docs/img/helloworld-d7-states.png)
+
+Frames sent with `cansend vcan0` show up in the CAN traffic panel:
+
+![Board view with CAN traffic panel](docs/img/board-can.png)
+
 ## Sister projects
 
 | Repository | Role | Docs |
