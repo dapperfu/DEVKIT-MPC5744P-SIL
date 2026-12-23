@@ -72,6 +72,22 @@
     <figure><img src="img/d7-green.png" alt="D7 green close-up"><figcaption>D7 green — the 1 Hz task.</figcaption></figure>
   </div>
 
+  <h2>Hello World, FreeRTOS</h2>
+  <p>The first example from the DEVKIT examples: three FreeRTOS tasks toggle red every 1000 ms, green every 500 ms and
+  blue every 250 ms. Together they step D7 through every colour combination, in real time.</p>
+  <figure>
+    <img src="img/helloworld-d7.gif" alt="Animated close-up of D7 cycling through colour combinations" style="max-width:300px">
+    <figcaption>D7 captured from the running view, about 2 s of virtual time.</figcaption>
+  </figure>
+  <figure>
+    <img src="img/helloworld-d7-states.png" alt="D7 states: red, red+green, green, green+blue, all three, red+blue, off">
+    <figcaption>Frames from one run: red · red+green · green · green+blue · all three · red+blue · off.</figcaption>
+  </figure>
+  <div class="pair">
+    <figure><img src="img/helloworld-all-on.png" alt="Board view with all three D7 colours on"><figcaption>All three tasks on at t = 8.177 s.</figcaption></figure>
+    <figure><img src="img/helloworld-off.png" alt="Board view with D7 off"><figcaption>All three off a moment later.</figcaption></figure>
+  </div>
+
   <h2>Test an ELF before flashing it</h2>
   <ol class="steps">
     <li><strong>Build your firmware as usual.</strong> No special build: the simulator boots the exact image you'd program into flash.
