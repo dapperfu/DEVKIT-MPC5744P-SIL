@@ -1,0 +1,15 @@
+# Two boards on one CAN bus, one window each. Output files get the ELF name:
+# out/pair_Hello_World_FreeRTOS.h5, out/pair_FreeRTOS_XCP_MPC5744P.h5.
+#   devkit-mpc5744p-sil examples/two_boards.toml
+
+[sim]
+elf = [
+  "../Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf",
+  "../../qemu-eabivle-sil/third-party/DEVKIT-MPC5744P-Examples/examples/applications/FreeRTOS_XCP_MPC5744P/FreeRTOS_XCP_MPC5744P.elf",
+]
+can = "vcan0"
+gdb = 1234            # board 1 on :1234, board 2 on :1235
+
+[record]
+file = "out/pair"
+formats = ["h5"]

@@ -7,42 +7,60 @@ blue channels), and exchange FlexCAN frames with host SocketCAN in a
 `candump`-style list.
 
 ```bash
-devkit-mpc5744p-sil Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf --can vcan0
+devkit-mpc5744p-sil examples/full.toml
 ```
 
-Give several ELFs to run one board per ELF, each in its own window with its
-own QEMU, all on the same CAN interface (`--record run.mf4` becomes
-`run_ECM1.mf4`, `run_ECM2.mf4`, ...):
+There are no command-line options: everything goes in one TOML file, the only
+argument (with none, the Hello World demo runs). [examples/](examples) has
+`full.toml` (every key, with its default), `screenshot.toml`, `video.toml`,
+`record.toml`, `calibration.toml`, `two_boards.toml` and `serve.toml`.
 
-```bash
-devkit-mpc5744p-sil ECM1.elf ECM2.elf --can vcan0
+| Table | What it sets |
+|---|---|
+| `[sim]` | `elf` (one, or a list: one board per ELF), `can`, `gdb`, `start`, `speed`, `max`, `stop_at`, `exit`, `dbc` |
+| `[record]` | `file` (no extension), `formats = ["mf4", "h5"]`, `calibrations` |
+| `[calibration]` | `a2l` (default: the ELF's `.a2l`), XCP `cmd_id` / `res_id` (0x7E0 / 0x7E1) |
+| `[plot]` | `show`, `window` (s), `signals = [{ name = "RV1", axis = "L1" }, ...]` |
+| `[image]` / `[[image]]` | `file` (.png/.jpg), `time` (s) or `step` (1 ms quanta) |
+| `[video]` / `[[video]]` | `file` (.webm VP9 / .mp4 H.264), `start`, `stop` (s), `fps`, `scaled` |
+| `[serve]` | `addr`: no window, WebSocket bridge for the browser view |
+
+Captures land exactly on time: the harness holds at the step an image or
+video frame is due until the window has captured it. A `scaled` video takes
+frames on virtual time, so it plays at 1x whatever speed the run had; an
+unscaled one follows the wall clock. Videos need `ffmpeg` (`FFMPEG` overrides it).
+
+## Toolbar
+
+Top row runs the simulation: Run/Stop/Step, **Speed** (a multiple of real
+time) with **max**, the measured speed-up, virtual time, Start/Stop QEMU.
+Bottom row gets data out and sets connections: Screenshot (PNG), Video
+(WebM, with **scaled**), Record/Save, GDB server, CAN bus.
+
+## Plot
+
+The right-hand panel lists the channels (board signals, and calibrations as
+they are seen) in a table. Its first four columns, L1 L2 R1 R2, put the
+channel on the Left1, Left2, Right1 or Right2 Y axis. Each axis scales itself
+and is drawn only if it has a channel.
+
+## Recording signals and calibrations
+
+Recording takes one sample at every 1 ms SYNC (`D7_red`, `D7_green`,
+`D7_blue`, `SW1`, `SW2`, `RV1`, against `time` in seconds of virtual time) and
+logs XCP calibrations. When an XCP master on the bus reads a calibration
+(UPLOAD) or changes it (DOWNLOAD), it is named from the A2L and stored with
+its value. Saving writes MDF4 and HDF5:
+
+```
+/signals/time, /signals/<name>
+/calibration/<name>/{time,value,write}      write: 0 = read, 1 = changed
+/calibration/events/{time,name,address,value,write}
 ```
 
-Docs: https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/ (served from `docs/`).
-
-## Recording signals
-
-**Record → Start recording** takes one sample at every 1 ms lockstep SYNC:
-`D7_red`, `D7_green`, `D7_blue`, `SW1`, `SW2` and `RV1`, against a `time`
-master channel in seconds of virtual time. **Stop and save…** writes an ASAM
-MDF 4.10 file (`.mf4`) or an HDF5 file (`.h5`), depending on the extension you choose.
-`--record FILE` starts recording at launch and saves to FILE on exit.
-
-```bash
-devkit-mpc5744p-sil Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf --record run.mf4
-```
-
-```python
-from asammdf import MDF
-df = MDF("run.mf4").to_dataframe()
-
-import h5py
-with h5py.File("run.h5") as f:
-    t, red = f["signals/time"][:], f["signals/D7_red"][:]
-```
-
-The HDF5 library is built statically by the `hdf5-metno` crate (CMake and a C
-compiler are needed for the first build).
+MDF4 holds the signals in data group 1 and one data group per calibration.
+To plot a recording, use `examples/read_h5.py` or `examples/read_h5.m` (MATLAB `h5read` works directly).
+The HDF5 library is built statically by `hdf5-metno` (needs CMake and a C compiler).
 
 ## Running from the web
 
@@ -51,7 +69,7 @@ A browser can't start QEMU, so QEMU and the harness lockstep run on a host under
 and the page talks to it over WebSocket:
 
 ```bash
-devkit-mpc5744p-sil Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf --serve 127.0.0.1:8765
+devkit-mpc5744p-sil examples/serve.toml
 ```
 
 Then open `sil/` on the Pages site (or `docs/sil/index.html` served locally). It connects to

@@ -1,0 +1,24 @@
+# Take PNG and JPG screenshots at fixed points, then close.
+#   devkit-mpc5744p-sil examples/screenshot.toml
+
+[sim]
+elf = "../Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf"
+can = "off"
+max = true            # nothing needs real time here
+stop_at = 3.0
+exit = true
+
+[plot]
+signals = [
+  { name = "D7_red",   axis = "L1" },
+  { name = "D7_green", axis = "L2" },
+  { name = "D7_blue",  axis = "R1" },
+]
+
+[[image]]
+file = "out/t1s.png"
+time = 1.0            # the first 1 ms step at or after 1.000 s
+
+[[image]]
+file = "out/step2500.jpg"
+step = 2500           # = 2.500 s

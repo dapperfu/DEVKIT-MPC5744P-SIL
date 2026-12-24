@@ -1,0 +1,9 @@
+# No window: run as the WebSocket bridge for the browser board view (docs/sil/).
+#   devkit-mpc5744p-sil examples/serve.toml
+
+[sim]
+elf = "../Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf"
+can = "auto"
+
+[serve]
+addr = "127.0.0.1:8765"

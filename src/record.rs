@@ -1,13 +1,22 @@
 //! Signal recording. Every lockstep SYNC appends one sample of the board's
-//! signals; a recording is saved as ASAM MDF 4.10 (`.mf4`) or HDF5 (`.h5`).
+//! signals, and XCP calibration reads and changes are logged as they are
+//! seen. A recording is saved as ASAM MDF 4.10 (`.mf4`), HDF5 (`.h5`), or both.
 //!
-//! Python:
-//! ```python
-//! from asammdf import MDF; df = MDF("run.mf4").to_dataframe()
-//! import h5py; f = h5py.File("run.h5"); f["signals/D7_red"][:]
-//! ```
+//! HDF5 layout (MATLAB `h5read`, Python `h5py`):
+//!   /signals/time                    f64 s, one row per 1 ms SYNC
+//!   /signals/<D7_red, ..., RV1>      u8 / u16
+//!   /calibration/<name>/time         f64 s, each read or change
+//!   /calibration/<name>/value        f64, physical value
+//!   /calibration/<name>/write        u8, 0 = read from target, 1 = changed
+//!   /calibration/events/{time,name,address,value,write}   all of them in order
+//!
+//! MDF: data group 1 holds the signals; each calibration has its own data
+//! group named after it, with `time`, the value and `write`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use crate::config::Format;
+pub use crate::xcp::CalEvent;
 
 /// One sample, taken at a SYNC.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -25,10 +34,27 @@ pub struct Sample {
 
 /// Signal names, in record order after the master channel `time`.
 pub const SIGNALS: [&str; 6] = ["D7_red", "D7_green", "D7_blue", "SW1", "SW2", "RV1"];
+pub const UNITS: [&str; 6] = ["", "", "", "", "", "counts"];
+
+impl Sample {
+    /// Signal `i` of SIGNALS.
+    pub fn get(&self, i: usize) -> f64 {
+        match i {
+            0 => f64::from(u8::from(self.red)),
+            1 => f64::from(u8::from(self.green)),
+            2 => f64::from(u8::from(self.blue)),
+            3 => f64::from(u8::from(self.sw1)),
+            4 => f64::from(u8::from(self.sw2)),
+            _ => f64::from(self.rv1),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Recording {
     pub samples: Vec<Sample>,
+    /// Calibration reads and changes, in the order seen.
+    pub cal: Vec<CalEvent>,
     /// ELF the samples came from, stored as file metadata.
     pub source: String,
 }
@@ -37,6 +63,7 @@ impl Recording {
     pub fn new(source: String) -> Self {
         Self {
             samples: Vec::new(),
+            cal: Vec::new(),
             source,
         }
     }
@@ -55,6 +82,32 @@ impl Recording {
                 path.display()
             )),
         }
+    }
+
+    /// Writes `base` with each format's extension; returns the files written.
+    pub fn save_all(&self, base: &Path, formats: &[Format]) -> Result<Vec<PathBuf>, String> {
+        let mut out = Vec::new();
+        for f in formats {
+            let p = base.with_extension(f.ext());
+            if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                let _ = std::fs::create_dir_all(d);
+            }
+            self.save(&p)?;
+            out.push(p);
+        }
+        Ok(out)
+    }
+
+    /// Calibration names, in the order first seen, with their events.
+    fn cal_groups(&self) -> Vec<(&str, Vec<&CalEvent>)> {
+        let mut groups: Vec<(&str, Vec<&CalEvent>)> = Vec::new();
+        for e in &self.cal {
+            match groups.iter_mut().find(|g| g.0 == e.name) {
+                Some(g) => g.1.push(e),
+                None => groups.push((&e.name, vec![e])),
+            }
+        }
+        groups
     }
 
     fn column(&self, i: usize) -> Vec<u16> {
@@ -100,8 +153,36 @@ impl Recording {
                 group.new_dataset_builder().with_data(&col).create(*name)
             }
             .map_err(e)?;
-            attr(&ds, "unit", if i == 5 { "counts" } else { "" })?;
+            attr(&ds, "unit", UNITS[i])?;
         }
+        let cal = file.create_group("calibration").map_err(e)?;
+        attr(&cal, "source", "XCP on CAN: UPLOAD = read (write 0), DOWNLOAD = change (write 1)")?;
+        for (name, evs) in self.cal_groups() {
+            let g = cal.create_group(name).map_err(e)?;
+            attr(&g, "address", &format!("0x{:08X}", evs[0].address))?;
+            attr(&g, "unit", &evs[0].unit)?;
+            let t: Vec<f64> = evs.iter().map(|x| x.t as f64 / 1e9).collect();
+            let v: Vec<f64> = evs.iter().map(|x| x.value).collect();
+            let w: Vec<u8> = evs.iter().map(|x| u8::from(x.write)).collect();
+            g.new_dataset_builder().with_data(&t).create("time").map_err(e)?;
+            g.new_dataset_builder().with_data(&v).create("value").map_err(e)?;
+            g.new_dataset_builder().with_data(&w).create("write").map_err(e)?;
+        }
+        let g = cal.create_group("events").map_err(e)?;
+        let t: Vec<f64> = self.cal.iter().map(|x| x.t as f64 / 1e9).collect();
+        let v: Vec<f64> = self.cal.iter().map(|x| x.value).collect();
+        let w: Vec<u8> = self.cal.iter().map(|x| u8::from(x.write)).collect();
+        let a: Vec<u32> = self.cal.iter().map(|x| x.address).collect();
+        let n: Vec<hdf5_metno::types::VarLenUnicode> = self
+            .cal
+            .iter()
+            .map(|x| x.name.parse().unwrap_or_default())
+            .collect();
+        g.new_dataset_builder().with_data(&t).create("time").map_err(e)?;
+        g.new_dataset_builder().with_data(&n).create("name").map_err(e)?;
+        g.new_dataset_builder().with_data(&a).create("address").map_err(e)?;
+        g.new_dataset_builder().with_data(&v).create("value").map_err(e)?;
+        g.new_dataset_builder().with_data(&w).create("write").map_err(e)?;
         Ok(())
     }
 
@@ -176,6 +257,51 @@ impl Recording {
             w.buf[p + 13..p + 15].copy_from_slice(&s.rv1.to_le_bytes());
             p += REC as usize;
         }
+        // One data group per calibration: time, value, write (f64 each).
+        let mut prev_dg = dg;
+        for (name, evs) in self.cal_groups() {
+            let dg = w.block(b"##DG", 4, 8);
+            w.link(prev_dg, 0, dg);
+            prev_dg = dg;
+            let cg = w.block(b"##CG", 6, 32);
+            w.link(dg, 1, cg);
+            let acq = w.text(b"##TX", name);
+            w.link(cg, 2, acq);
+            let cg_data = cg + 24 + 6 * 8;
+            w.put_u64(cg_data + 8, evs.len() as u64);
+            w.put_u32(cg_data + 24, 24);
+            let unit = evs[0].unit.as_str();
+            let mut prev: Option<usize> = None;
+            for (k, (cname, cunit)) in [("time", "s"), (name, unit), ("write", "")].into_iter().enumerate() {
+                let cn = w.block(b"##CN", 8, 72);
+                match prev {
+                    None => w.link(cg, 1, cn),
+                    Some(p) => w.link(p, 0, cn),
+                }
+                let tx = w.text(b"##TX", cname);
+                w.link(cn, 2, tx);
+                if !cunit.is_empty() {
+                    let u = w.text(b"##TX", cunit);
+                    w.link(cn, 6, u);
+                }
+                let d = cn + 24 + 8 * 8;
+                w.buf[d] = if k == 0 { 2 } else { 0 };
+                w.buf[d + 1] = u8::from(k == 0);
+                w.buf[d + 2] = 4;
+                w.put_u32(d + 4, 8 * k as u32);
+                w.put_u32(d + 8, 64);
+                prev = Some(cn);
+            }
+            let dt = w.block(b"##DT", 0, evs.len() * 24);
+            w.link(dg, 2, dt);
+            let mut p = dt + 24;
+            for e in evs {
+                for v in [e.t as f64 / 1e9, e.value, f64::from(u8::from(e.write))] {
+                    w.buf[p..p + 8].copy_from_slice(&v.to_le_bytes());
+                    p += 8;
+                }
+            }
+        }
         w.buf
     }
 }
@@ -240,6 +366,16 @@ mod tests {
                 rv1: (i * 400) as u16,
             });
         }
+        for (k, v) in [(0u64, 1.0, false), (3, 0.0, true), (7, 1.0, true)].map(|(k, v, w)| (k, (v, w))) {
+            r.cal.push(CalEvent {
+                t: k * 1_000_000,
+                name: "led_red_enable".into(),
+                address: 0x4000_0014,
+                value: v.0,
+                unit: String::new(),
+                write: v.1,
+            });
+        }
         r
     }
 
@@ -259,6 +395,8 @@ mod tests {
         r.save(&dir.join("t.mf4")).unwrap();
         r.save(&dir.join("t.h5")).unwrap();
         assert!(r.save(&dir.join("t.csv")).is_err());
+        let both = r.save_all(&dir.join("both"), &[Format::Mf4, Format::H5]).unwrap();
+        assert_eq!(both.len(), 2);
         if std::env::var_os("KEEP_REC").is_none() {
             std::fs::remove_dir_all(&dir).unwrap();
         }

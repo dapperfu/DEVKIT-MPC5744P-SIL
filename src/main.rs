@@ -1,6 +1,7 @@
 //! DEVKIT-MPC5744P board window. D7 follows Hello_World_FreeRTOS on the
 //! e200 QEMU harness (docs/system/ppc/e200-sil.rst in the qemu tree).
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -12,10 +13,15 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+mod capture;
+mod config;
 mod dbc;
+mod plot;
 mod record;
 mod serve;
-use record::{Recording, Sample};
+mod xcp;
+use config::{Config, Format};
+use record::{CalEvent, Recording, Sample};
 
 /// The e200 fork's emulator. The fork builds the DEVKIT boards into the
 /// e200-softmmu target only, and the installed toolchain's qemu-system-ppc
@@ -52,6 +58,9 @@ const J1_RETURN: &str = "PB6";
 /// Lines the CAN window keeps before it drops the oldest.
 const CAN_LINES: usize = 5000;
 
+/// Samples kept for the plot: 60 s at one per 1 ms SYNC.
+const HIST: usize = 60_000;
+
 /// Where the board's CAN bus is bridged on the host, through QEMU's
 /// `can-host-socketcan` backend. `candump <iface>` then sees the frames, and an
 /// XCP master on the same interface can calibrate the target.
@@ -72,15 +81,6 @@ impl CanBind {
         }
     }
 
-    /// The `--can` value that selects this binding.
-    fn arg(&self) -> String {
-        match self {
-            CanBind::Off => "off".into(),
-            CanBind::Auto => "auto".into(),
-            CanBind::Iface(n) => n.clone(),
-        }
-    }
-
     /// The host interface to open, or why there is none.
     fn resolve(&self) -> Result<Option<String>, String> {
         match self {
@@ -94,6 +94,21 @@ impl CanBind {
                 .ok_or_else(|| missing_iface("vcan0")),
         }
     }
+}
+
+/// The CAN interfaces on the host (ARPHRD_CAN is type 280), sorted.
+fn can_ifaces() -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir("/sys/class/net")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            std::fs::read_to_string(e.path().join("type")).is_ok_and(|t| t.trim() == "280")
+        })
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
 }
 
 fn iface_exists(name: &str) -> bool {
@@ -134,6 +149,12 @@ struct Board {
     rv1: u16,
     /// Samples taken at each SYNC while recording.
     rec: Option<Recording>,
+    /// The last HIST samples, for the plot.
+    hist: VecDeque<Sample>,
+    /// Calibration reads and changes seen this session.
+    cal: Vec<CalEvent>,
+    /// Virtual time over wall time, measured over the last half second.
+    speedup: f64,
 }
 
 /// Run control for one QEMU session, shared by the window and the harness thread.
@@ -150,6 +171,14 @@ struct CtrlState {
     /// Quanta still to run while stopped.
     steps: u32,
     quit: bool,
+    /// Multiple of real time; ignored when `max`.
+    speed: f64,
+    max: bool,
+    /// Bumped when the speed changes, so pacing starts over.
+    pace_gen: u64,
+    /// Hold at the first SYNC at or after this virtual time (ns) until the
+    /// window has captured it.
+    hold_at: Option<u64>,
 }
 
 impl Ctrl {
@@ -159,6 +188,10 @@ impl Ctrl {
                 running: true,
                 steps: 0,
                 quit: false,
+                speed: 1.0,
+                max: false,
+                pace_gen: 0,
+                hold_at: None,
             }),
             cv: Condvar::new(),
             child: Mutex::new(None),
@@ -203,19 +236,26 @@ impl Ctrl {
         self.state.lock().expect("ctrl lock").quit
     }
 
-    /// Blocks at a SYNC until the machine may run one more quantum.
-    /// Returns None on quit, otherwise whether it had to wait.
-    fn wait_turn(&self) -> Option<bool> {
+    /// (speed, max, pace_gen)
+    fn pace(&self) -> (f64, bool, u64) {
+        let s = self.state.lock().expect("ctrl lock");
+        (s.speed, s.max, s.pace_gen)
+    }
+
+    /// Blocks at the SYNC at virtual time `t` until the machine may run one
+    /// more quantum. Returns None on quit, otherwise whether it had to wait.
+    fn wait_turn(&self, t: u64) -> Option<bool> {
         let mut state = self.state.lock().expect("ctrl lock");
         let mut waited = false;
         loop {
             if state.quit {
                 return None;
             }
-            if state.running {
+            let held = state.hold_at.is_some_and(|h| t >= h);
+            if !held && state.running {
                 return Some(waited);
             }
-            if state.steps > 0 {
+            if !held && state.steps > 0 {
                 state.steps -= 1;
                 return Some(waited);
             }
@@ -246,125 +286,93 @@ mod tempfile_dir {
     }
 }
 
-const USAGE: &str = "usage: devkit-mpc5744p-sil [ELF...] [--can auto|off|IFACE] [--record FILE.mf4|FILE.h5] [--serve ADDR] [--gdb PORT] [--no-start]";
+const USAGE: &str = "usage: devkit-mpc5744p-sil [CONFIG.toml]
+
+Every setting (ELFs, CAN, speed, recording, plot, images, video) is in the
+TOML file; see examples/ in the source tree. With no file, the
+Hello_World_FreeRTOS demo runs on CAN auto.";
+
+/// Set on the processes started for the second and further ELFs: which
+/// ELF of the config this process runs.
+const BOARD_ENV: &str = "DEVKIT_SIL_BOARD";
 
 fn main() -> eframe::Result {
-    let mut elfs: Vec<PathBuf> = Vec::new();
-    let mut can = CanBind::Auto;
-    let mut record: Option<PathBuf> = None;
-    let mut serve_addr: Option<String> = None;
-    let mut gdb: Option<u16> = None;
-    let mut autostart = true;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--can" => match args.next() {
-                Some(v) => can = CanBind::parse(&v),
-                None => {
-                    eprintln!("{USAGE}");
-                    std::process::exit(2);
-                }
-            },
-            "--record" => match args.next() {
-                Some(v) => record = Some(PathBuf::from(v)),
-                None => {
-                    eprintln!("{USAGE}");
-                    std::process::exit(2);
-                }
-            },
-            "--gdb" => match args.next().and_then(|v| v.parse().ok()) {
-                Some(p) => gdb = Some(p),
-                None => {
-                    eprintln!("--gdb needs a TCP port\n{USAGE}");
-                    std::process::exit(2);
-                }
-            },
-            "--no-start" => autostart = false,
-            "--serve" => match args.next() {
-                Some(v) => serve_addr = Some(v),
-                None => {
-                    eprintln!("{USAGE}");
-                    std::process::exit(2);
-                }
-            },
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            _ if arg.starts_with('-') => {
-                eprintln!("unknown option {arg}\n{USAGE}");
-                std::process::exit(2);
-            }
-            _ => elfs.push(PathBuf::from(arg)),
-        }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return Ok(());
     }
-    if elfs.is_empty() {
-        elfs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf"));
-    }
-    if elfs.len() > 1 && serve_addr.is_some() {
-        eprintln!("--serve takes one ELF; run one bridge per ELF on its own address");
+    if args.len() > 1 || args.iter().any(|a| a.starts_with('-')) {
+        eprintln!("{USAGE}");
         std::process::exit(2);
     }
-    // One board per ELF: each extra ELF runs as its own process (own window,
-    // own QEMU) on the same CAN binding; recordings get the ELF name appended.
-    let mut children = Vec::new();
-    if elfs.len() > 1 {
-        let exe = std::env::current_exe().expect("current exe");
-        for (k, extra) in elfs[1..].iter().enumerate() {
-            let mut cmd = std::process::Command::new(&exe);
-            cmd.arg(extra).arg("--can").arg(can.arg());
-            // Each board's gdbstub gets the next port.
-            if let Some(p) = gdb {
-                cmd.arg("--gdb").arg((p + 1 + k as u16).to_string());
-            }
-            if !autostart {
-                cmd.arg("--no-start");
-            }
-            if let Some(r) = &record {
-                cmd.arg("--record").arg(record_for(r, extra));
-            }
-            match cmd.spawn() {
-                Ok(c) => children.push(c),
-                Err(e) => eprintln!("{}: {e}", extra.display()),
-            }
-        }
-        record = record.map(|r| record_for(&r, &elfs[0]));
+    let path = args.first().map(PathBuf::from);
+    let mut cfg = match &path {
+        Some(p) => Config::load(p).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }),
+        None => Config::default(),
+    };
+    if cfg.sim.elf.is_empty() {
+        cfg.sim.elf.push(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf"));
     }
-    let elf = elfs.remove(0);
-    let peers = elfs;
-    if let Some(addr) = serve_addr {
-        if let Err(e) = serve::serve(&addr, elf, can) {
-            eprintln!("--serve {addr}: {e}");
+    let n = cfg.sim.elf.len();
+    if n > 1 && cfg.serve.is_some() {
+        eprintln!("[serve] takes one ELF; run one bridge per ELF on its own address");
+        std::process::exit(2);
+    }
+    // One board per ELF: each further ELF runs as its own process (own
+    // window, own QEMU) from the same config, told which ELF is its own.
+    let mut children = Vec::new();
+    let k = match std::env::var(BOARD_ENV).ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(k) if k < n => k,
+        _ => {
+            if let (true, Some(p)) = (n > 1, &path) {
+                let exe = std::env::current_exe().expect("current exe");
+                for k in 1..n {
+                    match Command::new(&exe).arg(p).env(BOARD_ENV, k.to_string()).spawn() {
+                        Ok(c) => children.push(c),
+                        Err(e) => eprintln!("{}: {e}", cfg.sim.elf[k].display()),
+                    }
+                }
+            }
+            0
+        }
+    };
+    let peers: Vec<PathBuf> = cfg
+        .sim
+        .elf
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != k)
+        .map(|(_, e)| e.clone())
+        .collect();
+    let cfg = cfg.for_board(k);
+    let elf = cfg.sim.elf[0].clone();
+    if let Some(serve) = &cfg.serve {
+        let can = CanBind::parse(&cfg.sim.can);
+        if let Err(e) = serve::serve(&serve.addr, elf, can) {
+            eprintln!("[serve] {}: {e}", serve.addr);
             std::process::exit(1);
         }
         return Ok(());
     }
     let native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 720.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 820.0]),
         ..Default::default()
     };
     let title = format!("DEVKIT-MPC5744P - {}", elf.file_stem().unwrap_or_default().to_string_lossy());
     let result = eframe::run_native(
         &title,
         native,
-        Box::new(|cc| Ok(Box::new(View::new(cc, elf, can, record, peers, gdb, autostart)))),
+        Box::new(|cc| Ok(Box::new(View::new(cc, cfg, peers)))),
     );
     for mut c in children {
         let _ = c.wait();
     }
     result
-}
-
-/// run.mf4 + ECM1.elf -> run_ECM1.mf4
-fn record_for(path: &Path, elf: &Path) -> PathBuf {
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let tag = elf.file_stem().unwrap_or_default().to_string_lossy();
-    let mut name = format!("{stem}_{tag}");
-    if let Some(ext) = path.extension() {
-        name = format!("{name}.{}", ext.to_string_lossy());
-    }
-    path.with_file_name(name)
 }
 
 struct Session {
@@ -373,14 +381,14 @@ struct Session {
 }
 
 impl Session {
-    fn start(elf: PathBuf, can: CanBind, gdb: Option<u16>) -> Self {
+    fn start(elf: PathBuf, can: CanBind, gdb: Option<u16>, snoop: Option<xcp::Snoop>) -> Self {
         let board = Arc::new(Mutex::new(Board {
             status: format!("starting QEMU with {}", elf.display()),
             ..Default::default()
         }));
         let ctrl = Arc::new(Ctrl::new());
         let (b, c) = (Arc::clone(&board), Arc::clone(&ctrl));
-        thread::spawn(move || run_qemu(b, c, elf, can, gdb));
+        thread::spawn(move || run_qemu(b, c, elf, can, gdb, snoop));
         Self { board, ctrl }
     }
 
@@ -396,6 +404,37 @@ impl Session {
     }
 }
 
+/// A video being captured: from the config, or started from the toolbar.
+struct Clip {
+    file: PathBuf,
+    /// Virtual ns; `stop` is u64::MAX for a toolbar video until it is stopped.
+    start: u64,
+    stop: u64,
+    fps: u32,
+    /// Frames on virtual time (plays at 1x whatever the run speed), not wall time.
+    scaled: bool,
+    video: Option<capture::Video>,
+    /// Virtual time of the next frame, for a scaled clip.
+    next: u64,
+    /// Wall clock at the first frame, for an unscaled clip.
+    wall0: Option<Instant>,
+    done: bool,
+}
+
+impl Clip {
+    fn period(&self) -> u64 {
+        1_000_000_000 / u64::from(self.fps.max(1))
+    }
+}
+
+/// What a screenshot was taken for, carried through egui's screenshot event.
+enum Shot {
+    /// Scheduled images and video frames, at this virtual time.
+    Sync(u64),
+    /// The toolbar's screenshot button.
+    Manual(PathBuf),
+}
+
 struct View {
     session: Session,
     pot: u32,
@@ -409,19 +448,44 @@ struct View {
     show_can: bool,
     /// The CAN view floats in its own window instead of sitting under the board.
     can_popped: bool,
+    /// Quarter turns clockwise of the board view, 0..4.
+    rotation: u8,
     /// The loaded DBC; the CAN view shows its signals in a table.
     decoder: Option<dbc::Decoder>,
     /// Show the scrolling dump even with a DBC loaded.
     can_raw: bool,
     /// Highlight changed values in amber for a second.
     can_diff: bool,
-    /// `--record`: recording starts with each session and is saved here on exit.
-    record_to: Option<PathBuf>,
+    /// `[record]`: recording starts with each session and is saved on exit.
+    record: Option<config::Record>,
     /// The other ELFs started with this one (their boards run in child processes).
     peers: Vec<PathBuf>,
     /// QEMU is started with its gdbstub on `gdb_port`.
     gdb: bool,
     gdb_port: u16,
+    /// Run speed, a multiple of real time, and run-as-fast-as-possible.
+    speed: f64,
+    max: bool,
+    /// `[calibration]`: where the A2L is and the XCP CAN ids.
+    cal_cfg: config::Calibration,
+    /// Scheduled images: (virtual ns, file), soonest first.
+    shots: Vec<(u64, PathBuf)>,
+    clips: Vec<Clip>,
+    /// Toolbar videos are scaled to virtual time.
+    scaled: bool,
+    /// A screenshot has been asked for and not yet delivered.
+    in_flight: bool,
+    /// The hold last given to the harness.
+    hold: Option<u64>,
+    stop_at: Option<u64>,
+    stopped_at_end: bool,
+    /// Close the window once everything scheduled is done.
+    exit: bool,
+    exiting: bool,
+    /// Videos still being finished by ffmpeg.
+    finishing: Vec<thread::JoinHandle<()>>,
+    plot: plot::Plot,
+    show_plot: bool,
 }
 
 impl View {
@@ -446,22 +510,51 @@ impl View {
         }
     }
 
+    /// The calibration watcher for this ELF, if it has an A2L with
+    /// scalar calibrations.
+    fn snoop(&self) -> Option<xcp::Snoop> {
+        let path = self.cal_cfg.a2l.clone().unwrap_or_else(|| self.elf.with_extension("a2l"));
+        let a2l = xcp::A2l::load(&path).ok()?;
+        (!a2l.chars.is_empty()).then(|| xcp::Snoop::new(a2l, self.cal_cfg.cmd_id, self.cal_cfg.res_id))
+    }
+
+    fn start_session(&mut self) {
+        self.session = Session::start(
+            self.elf.clone(),
+            self.can_bind.clone(),
+            self.gdb.then_some(self.gdb_port),
+            self.snoop(),
+        );
+        self.push_pace();
+        self.hold = None;
+    }
+
     fn load(&mut self, elf: PathBuf) {
         self.session.ctrl.shutdown();
-        self.elf = elf.clone();
-        self.save_cli_recording();
-        self.session = Session::start(elf, self.can_bind.clone(), self.gdb.then_some(self.gdb_port));
+        self.elf = elf;
+        self.save_cfg_recording();
+        self.start_session();
         self.sent_pot = None;
         self.switches = [false; 2];
-        if self.record_to.is_some() {
+        if self.record.is_some() {
             self.start_recording();
         }
     }
 
     fn stop_qemu(&mut self) {
         self.session.ctrl.shutdown();
-        self.save_cli_recording();
+        self.save_cfg_recording();
         set_status(&self.session.board, "QEMU stopped");
+    }
+
+    /// Hands the speed to the harness; pacing starts over from here.
+    fn push_pace(&self) {
+        let (speed, max) = (self.speed, self.max);
+        self.session.ctrl.update(|s| {
+            s.speed = speed;
+            s.max = max;
+            s.pace_gen += 1;
+        });
     }
 
     fn start_recording(&self) {
@@ -475,22 +568,31 @@ impl View {
         self.session.board.lock().expect("board lock").rec.take()
     }
 
-    fn save_recording(&self, rec: &Recording, path: &Path) {
-        let status = match rec.save(path) {
-            Ok(()) => format!("saved {} samples to {}", rec.samples.len(), path.display()),
+    fn save_recording(&self, rec: &Recording, base: &Path, formats: &[Format]) {
+        let status = match rec.save_all(base, formats) {
+            Ok(files) => format!(
+                "saved {} samples, {} calibration events to {}",
+                rec.samples.len(),
+                rec.cal.len(),
+                files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ")
+            ),
             Err(e) => format!("could not save recording: {e}"),
         };
         eprintln!("{status}");
         set_status(&self.session.board, status);
     }
 
-    fn save_cli_recording(&self) {
-        if let (Some(path), Some(rec)) = (&self.record_to, self.take_recording()) {
-            self.save_recording(&rec, path);
+    fn save_cfg_recording(&self) {
+        if let (Some(r), Some(mut rec)) = (&self.record, self.take_recording()) {
+            if !r.calibrations {
+                rec.cal.clear();
+            }
+            self.save_recording(&rec, &r.file, &r.formats);
         }
     }
 
-    /// Stops the recording and asks where to save it.
+    /// Stops the recording and asks where to save it: the name chosen is
+    /// written as both .mf4 and .h5.
     fn save_recording_as(&self) {
         let Some(rec) = self.take_recording() else {
             return;
@@ -501,13 +603,11 @@ impl View {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "recording".into());
         let path = rfd::FileDialog::new()
-            .set_title("Save recording")
-            .set_file_name(format!("{stem}.mf4"))
-            .add_filter("MDF4", &["mf4"])
-            .add_filter("HDF5", &["h5", "hdf5"])
+            .set_title("Save recording (writes .mf4 and .h5)")
+            .set_file_name(&stem)
             .save_file();
         match path {
-            Some(path) => self.save_recording(&rec, &path),
+            Some(path) => self.save_recording(&rec, &path, &[Format::Mf4, Format::H5]),
             // Cancelled: keep the samples so they can be saved later.
             None => self.session.board.lock().expect("board lock").rec = Some(rec),
         }
@@ -516,6 +616,166 @@ impl View {
     fn recording(&self) -> Option<usize> {
         let board = self.session.board.lock().expect("board lock");
         board.rec.as_ref().map(|r| r.samples.len())
+    }
+
+    /// `<elf>_<t>s.<ext>` in the working directory, for toolbar captures.
+    fn capture_name(&self, t: u64, ext: &str) -> PathBuf {
+        let stem = self.elf.file_stem().unwrap_or_default().to_string_lossy();
+        PathBuf::from(format!("{stem}_{:.3}s.{ext}", t as f64 / 1e9))
+    }
+
+    /// The toolbar video, if one is running.
+    fn manual_clip(&mut self) -> Option<&mut Clip> {
+        self.clips.iter_mut().find(|c| !c.done && c.stop == u64::MAX)
+    }
+
+    /// Ends a clip and finishes its file in the background.
+    fn finish_clip(&mut self, i: usize) {
+        self.clips[i].done = true;
+        if let Some(v) = self.clips[i].video.take() {
+            let board = Arc::clone(&self.session.board);
+            self.finishing.push(thread::spawn(move || {
+                let status = v.finish().unwrap_or_else(|e| e);
+                eprintln!("{status}");
+                set_status(&board, status);
+            }));
+        } else {
+            set_status(&self.session.board, format!("{}: no frames captured", self.clips[i].file.display()));
+        }
+    }
+
+    /// Where the harness must hold next so the window can capture: the
+    /// next image, the next frame of a scaled video, and `stop_at`.
+    fn next_hold(&self) -> Option<u64> {
+        let shots = self.shots.iter().map(|s| s.0);
+        let clips = self
+            .clips
+            .iter()
+            .filter(|c| !c.done && c.scaled)
+            .map(|c| c.next.max(c.start));
+        let stop = self.stop_at.filter(|_| !self.stopped_at_end);
+        shots.chain(clips).chain(stop).min()
+    }
+
+    /// Takes a captured frame at virtual time `t`: saves the images due and
+    /// feeds the videos.
+    fn on_frame(&mut self, t: u64, img: &egui::ColorImage) {
+        let (due, later): (Vec<_>, Vec<_>) = self.shots.drain(..).partition(|s| s.0 <= t);
+        self.shots = later;
+        for (_, file) in due {
+            let status = match capture::save_image(img, &file) {
+                Ok(()) => format!("saved {} at t = {:.3} s", file.display(), t as f64 / 1e9),
+                Err(e) => e,
+            };
+            eprintln!("{status}");
+            set_status(&self.session.board, status);
+        }
+        for i in 0..self.clips.len() {
+            let c = &mut self.clips[i];
+            if c.done || t < c.start {
+                continue;
+            }
+            let count = if c.scaled {
+                let mut n = 0;
+                while c.next <= t && c.next < c.stop {
+                    n += 1;
+                    c.next += c.period();
+                }
+                n
+            } else if t < c.stop {
+                let wall0 = *c.wall0.get_or_insert_with(Instant::now);
+                let due = (wall0.elapsed().as_secs_f64() * f64::from(c.fps)) as u64 + 1;
+                due.saturating_sub(c.video.as_ref().map_or(0, |v| v.frames)) as u32
+            } else {
+                0
+            };
+            if count > 0 {
+                match &mut c.video {
+                    Some(v) => v.push(img, count),
+                    None => match capture::Video::start(&c.file, c.fps, img) {
+                        Ok(mut v) => {
+                            v.push(img, count - 1);
+                            c.video = Some(v);
+                        }
+                        Err(e) => {
+                            c.done = true;
+                            eprintln!("{e}");
+                            set_status(&self.session.board, e);
+                            continue;
+                        }
+                    },
+                }
+            }
+            if (c.scaled && c.next >= c.stop) || (!c.scaled && t >= c.stop) {
+                self.finish_clip(i);
+            }
+        }
+    }
+
+    /// Before drawing: takes delivered screenshots and moves the hold on.
+    fn capture_begin(&mut self, ctx: &egui::Context, t: u64) {
+        let shots: Vec<(egui::UserData, Arc<egui::ColorImage>)> = ctx.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Screenshot { user_data, image, .. } => Some((user_data.clone(), Arc::clone(image))),
+                    _ => None,
+                })
+                .collect()
+        });
+        for (data, img) in shots {
+            match data.data.as_ref().and_then(|d| d.downcast_ref::<Shot>()) {
+                Some(Shot::Sync(t)) => {
+                    self.in_flight = false;
+                    self.on_frame(*t, &img);
+                }
+                Some(Shot::Manual(path)) => {
+                    let status = match capture::save_image(&img, path) {
+                        Ok(()) => format!("saved {}", path.display()),
+                        Err(e) => e,
+                    };
+                    set_status(&self.session.board, status);
+                }
+                None => {}
+            }
+        }
+        // Unscaled videos past their end get no more frames.
+        for i in 0..self.clips.len() {
+            if !self.clips[i].done && !self.clips[i].scaled && t >= self.clips[i].stop {
+                self.finish_clip(i);
+            }
+        }
+        if let Some(stop) = self.stop_at {
+            if !self.stopped_at_end && t >= stop {
+                self.stopped_at_end = true;
+                self.stop();
+                set_status(&self.session.board, format!("stopped at t = {:.3} s", t as f64 / 1e9));
+            }
+        }
+        let hold = self.next_hold();
+        if hold != self.hold {
+            self.hold = hold;
+            self.session.ctrl.update(|s| s.hold_at = hold);
+        }
+    }
+
+    /// After drawing: asks for a screenshot of this frame when one is due,
+    /// and closes the window when a `[sim] exit` run is done.
+    fn capture_end(&mut self, ctx: &egui::Context, t: u64) {
+        let alive = !self.session.ctrl.quitting();
+        let held = self.hold.is_some_and(|h| t >= h);
+        let wall = self.clips.iter().any(|c| !c.done && !c.scaled && t >= c.start && t < c.stop);
+        if alive && !self.in_flight && (held || wall) {
+            self.in_flight = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(Shot::Sync(t))));
+        }
+        let pending = !self.shots.is_empty() || self.clips.iter().any(|c| !c.done);
+        let at_end = self.stop_at.is_none() || self.stopped_at_end;
+        if self.exit && !self.exiting && !pending && at_end && !self.in_flight {
+            self.exiting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     /// RV1 and the user switches SW1/SW2, driven through the harness.
@@ -607,7 +867,7 @@ impl View {
                     let rec = self.recording();
                     if ui
                         .add_enabled(rec.is_none(), egui::Button::new("Start recording"))
-                        .on_hover_text("Sample D7, SW1, SW2 and RV1 at every 1 ms SYNC")
+                        .on_hover_text("Sample D7, SW1, SW2 and RV1 at every 1 ms SYNC, and XCP calibrations")
                         .clicked()
                     {
                         self.start_recording();
@@ -615,7 +875,7 @@ impl View {
                     }
                     if ui
                         .add_enabled(rec.is_some(), egui::Button::new("Stop and save…"))
-                        .on_hover_text("Save as .mf4 (MDF4) or .h5 (HDF5)")
+                        .on_hover_text("Save as both .mf4 (MDF4) and .h5 (HDF5)")
                         .clicked()
                     {
                         ui.close();
@@ -652,34 +912,40 @@ impl View {
                     if bind != before {
                         self.can_bind = bind;
                         ui.close();
-                        self.load(self.elf.clone());
+                        // A stopped QEMU takes the new bus when it is started.
+                        if !self.session.ctrl.quitting() {
+                            self.load(self.elf.clone());
+                        }
                     }
                 });
                 ui.menu_button("View", |ui| {
-                    ui.checkbox(&mut self.show_can, "CAN traffic");
+                    ui.checkbox(&mut self.show_plot, "Plot");
+                    ui.checkbox(&mut self.show_can, "CAN Frames");
                     ui.add_enabled(
                         self.show_can,
-                        egui::Checkbox::new(&mut self.can_popped, "Pop out CAN traffic"),
+                        egui::Checkbox::new(&mut self.can_popped, "Pop out CAN Frames"),
                     );
+                    ui.separator();
+                    if ui.button("⟳ Rotate board").clicked() {
+                        self.rotation = (self.rotation + 1) % 4;
+                    }
                 });
             });
         });
     }
 
-    fn tool_bar(&mut self, ctx: &egui::Context, t: u64) {
+    /// Two rows. Top: running the simulation (run control, speed, time,
+    /// QEMU). Bottom: getting data out (screenshot, video, recording) and
+    /// the connections (GDB, CAN).
+    fn tool_bar(&mut self, ctx: &egui::Context, t: u64, speedup: f64) {
         egui::TopBottomPanel::top("tools").show(ctx, |ui| {
+            let running = self.session.ctrl.running();
+            let alive = !self.session.ctrl.quitting();
             ui.horizontal(|ui| {
-                let running = self.session.ctrl.running();
-                if ui
-                    .add_enabled(!running, egui::Button::new("▶ Run"))
-                    .clicked()
-                {
+                if ui.add_enabled(!running, egui::Button::new("▶ Run")).clicked() {
                     self.run();
                 }
-                if ui
-                    .add_enabled(running, egui::Button::new("⏹ Stop"))
-                    .clicked()
-                {
+                if ui.add_enabled(running, egui::Button::new("⏹ Stop")).clicked() {
                     self.stop();
                 }
                 if ui
@@ -690,7 +956,32 @@ impl View {
                     self.step();
                 }
                 ui.separator();
-                let alive = !self.session.ctrl.quitting();
+                ui.label("Speed");
+                let sp = ui
+                    .add_enabled(
+                        !self.max,
+                        egui::DragValue::new(&mut self.speed)
+                            .range(0.01..=1000.0)
+                            .speed(0.05)
+                            .max_decimals(2)
+                            .suffix("×"),
+                    )
+                    .on_hover_text("Multiple of real time: 2 runs twice as fast, 0.5 half as fast");
+                let mx = ui
+                    .checkbox(&mut self.max, "max")
+                    .on_hover_text("Run as fast as the host allows");
+                if sp.changed() || mx.changed() {
+                    self.push_pace();
+                }
+                let actual = if running && alive {
+                    format!("{speedup:>6.2}× actual")
+                } else {
+                    "     —× actual".into()
+                };
+                ui.monospace(actual).on_hover_text("Virtual time over wall time, last 0.5 s");
+                ui.separator();
+                ui.monospace(format!("t = {:>10.3} s", t as f64 / 1e9));
+                ui.separator();
                 if alive {
                     if ui.button("⏏ Stop QEMU").on_hover_text("Kill QEMU").clicked() {
                         self.stop_qemu();
@@ -698,41 +989,147 @@ impl View {
                 } else if ui.button("⏻ Start QEMU").on_hover_text("Start QEMU with the loaded ELF").clicked() {
                     self.load(self.elf.clone());
                 }
-                let gdb_toggled = ui
-                    .checkbox(&mut self.gdb, "GDB server")
-                    .on_hover_text(format!("Start QEMU with its gdbstub: target remote :{}", self.gdb_port))
-                    .changed();
-                ui.add_enabled(
-                    !self.gdb,
-                    egui::DragValue::new(&mut self.gdb_port).range(1024..=65535),
-                );
-                // The gdbstub is a QEMU option: a running QEMU restarts to take it.
-                if gdb_toggled && alive {
-                    self.load(self.elf.clone());
-                }
-                ui.separator();
-                ui.monospace(format!("t = {:.3} ms", t as f64 / 1e6));
-                ui.separator();
                 let name = self
                     .elf
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                ui.label(name);
-                ui.separator();
-                if let Some(n) = self.recording() {
-                    ui.colored_label(egui::Color32::from_rgb(220, 40, 40), format!("● REC {n}"));
-                    ui.separator();
+                ui.label(name).on_hover_text(self.elf.display().to_string());
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .button("⟳ Rotate")
+                    .on_hover_text("Rotate the board 90° clockwise")
+                    .clicked()
+                {
+                    self.rotation = (self.rotation + 1) % 4;
                 }
-                match self.can_bind.resolve() {
-                    Ok(Some(i)) => ui.label(format!("CAN ⇄ {i}")),
-                    Ok(None) => ui.weak("CAN not bound"),
-                    Err(e) => ui
-                        .colored_label(ui.visuals().warn_fg_color, "CAN interface missing")
-                        .on_hover_text(e),
-                };
+                ui.separator();
+                if ui
+                    .button("📷 Screenshot")
+                    .on_hover_text("Save the window as PNG in the working directory")
+                    .clicked()
+                {
+                    let path = self.capture_name(t, "png");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(Shot::Manual(path))));
+                }
+                let recording_video = self.manual_clip().map(|c| c.video.as_ref().map_or(0.0, |v| v.seconds()));
+                match recording_video {
+                    Some(secs) => {
+                        if ui
+                            .button(egui::RichText::new(format!("⏹ Video {secs:.1} s")).color(egui::Color32::from_rgb(220, 40, 40)))
+                            .clicked()
+                        {
+                            if let Some(i) = self.clips.iter().position(|c| !c.done && c.stop == u64::MAX) {
+                                self.finish_clip(i);
+                            }
+                        }
+                    }
+                    None => {
+                        if ui
+                            .add_enabled(alive, egui::Button::new("⏺ Video"))
+                            .on_hover_text("Record the window as WebM (VP9) in the working directory")
+                            .clicked()
+                        {
+                            let file = self.capture_name(t, "webm");
+                            self.clips.push(Clip {
+                                file,
+                                start: t,
+                                stop: u64::MAX,
+                                fps: 30,
+                                scaled: self.scaled,
+                                video: None,
+                                next: t,
+                                wall0: None,
+                                done: false,
+                            });
+                        }
+                    }
+                }
+                ui.checkbox(&mut self.scaled, "scaled").on_hover_text(
+                    "Take frames on virtual time, so the video plays at 1× whatever the run speed",
+                );
+                ui.separator();
+                match self.recording() {
+                    Some(n) => {
+                        ui.colored_label(egui::Color32::from_rgb(220, 40, 40), format!("● REC {n}"));
+                        if ui.button("Save…").on_hover_text("Stop and save as .mf4 and .h5").clicked() {
+                            self.save_recording_as();
+                        }
+                    }
+                    None => {
+                        if ui
+                            .button("● Record")
+                            .on_hover_text("Sample D7, SW1, SW2, RV1 at every 1 ms SYNC, and XCP calibrations")
+                            .clicked()
+                        {
+                            self.start_recording();
+                        }
+                    }
+                }
+                ui.separator();
+                let gdb_toggled = ui
+                    .checkbox(&mut self.gdb, "GDB server")
+                    .on_hover_text(format!("Start QEMU with its gdbstub: target remote :{}", self.gdb_port))
+                    .changed();
+                ui.add_enabled(!self.gdb, egui::DragValue::new(&mut self.gdb_port).range(1024..=65535));
+                // The gdbstub is a QEMU option: a running QEMU restarts to take it.
+                if gdb_toggled && alive {
+                    self.load(self.elf.clone());
+                }
+                ui.separator();
+                if !alive {
+                    // QEMU is stopped: the bus can be changed before it starts.
+                    self.can_picker(ui);
+                } else {
+                    match self.can_bind.resolve() {
+                        Ok(Some(i)) => ui.label(format!("CAN ⇄ {i}")).on_hover_text("Stop QEMU to change the CAN bus"),
+                        Ok(None) => ui.weak("CAN not bound"),
+                        Err(e) => ui
+                            .colored_label(ui.visuals().warn_fg_color, "CAN interface missing")
+                            .on_hover_text(e),
+                    };
+                }
             });
         });
+    }
+
+    /// The toolbar's CAN bus editor, shown while QEMU is stopped.
+    fn can_picker(&mut self, ui: &mut egui::Ui) {
+        ui.label("CAN ⇄");
+        let mut bind = self.can_bind.clone();
+        let text = match &bind {
+            CanBind::Off => "off".to_string(),
+            CanBind::Auto => "auto".to_string(),
+            CanBind::Iface(n) => n.clone(),
+        };
+        egui::ComboBox::from_id_salt("can_bind")
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut bind, CanBind::Auto, "auto (can0, else vcan0)");
+                for name in can_ifaces() {
+                    let iface = CanBind::Iface(name.clone());
+                    ui.selectable_value(&mut bind, iface, name);
+                }
+                ui.selectable_value(&mut bind, CanBind::Off, "off (log only)");
+            });
+        let edit = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.can_custom)
+                    .hint_text("other, e.g. vcan1")
+                    .desired_width(80.0),
+            )
+            .on_hover_text("Type an interface name and press Enter");
+        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let name = self.can_custom.trim();
+            if !name.is_empty() {
+                bind = CanBind::parse(name);
+            }
+        }
+        self.can_bind = bind;
+        if let Err(e) = self.can_bind.resolve() {
+            ui.colored_label(ui.visuals().warn_fg_color, "missing").on_hover_text(e);
+        }
     }
 
     fn run(&self) {
@@ -756,7 +1153,7 @@ impl View {
             return;
         }
         let mut open = true;
-        egui::Window::new("CAN traffic")
+        egui::Window::new("CAN Frames")
             .open(&mut open)
             .default_size([560.0, 320.0])
             .show(ctx, |ui| self.can_contents(ui));
@@ -768,7 +1165,7 @@ impl View {
         let mut board = self.session.board.lock().expect("board lock");
         ui.horizontal(|ui| {
             if !self.can_popped {
-                ui.strong("CAN traffic");
+                ui.strong("CAN Frames");
             }
             ui.label(format!("{} frames", board.can.len()));
             if ui.button("Clear").clicked() {
@@ -777,6 +1174,9 @@ impl View {
             let label = if self.can_popped { "Dock" } else { "Pop out" };
             if ui.button(label).clicked() {
                 self.can_popped = !self.can_popped;
+            }
+            if !self.can_popped && ui.button("✕").on_hover_text("Close (reopen from View)").clicked() {
+                self.show_can = false;
             }
             ui.separator();
             if ui.button("Load DBC…").clicked() {
@@ -826,15 +1226,7 @@ impl View {
             });
     }
 
-    fn new(
-        cc: &eframe::CreationContext<'_>,
-        elf: PathBuf,
-        can: CanBind,
-        record_to: Option<PathBuf>,
-        peers: Vec<PathBuf>,
-        gdb: Option<u16>,
-        autostart: bool,
-    ) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, cfg: Config, peers: Vec<PathBuf>) -> Self {
         let image = image::load_from_memory(BOARD_JPEG).expect("board jpeg");
         let rgba = image.to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
@@ -842,13 +1234,43 @@ impl View {
         let texture =
             cc.egui_ctx
                 .load_texture("devkit-mpc5744p", color, egui::TextureOptions::LINEAR);
-        let view = Self {
-            session: if autostart {
-                Session::start(elf.clone(), can.clone(), gdb)
-            } else {
-                Session::stopped()
-            },
-            elf,
+        let can = CanBind::parse(&cfg.sim.can);
+        let mut plot = plot::Plot::new(cfg.plot.window.clamp(0.01, HIST as f64 / 1000.0));
+        for s in &cfg.plot.signals {
+            for a in s.axis.iter().filter_map(|a| plot::Axis::parse(a)) {
+                plot.set(&s.name, a);
+            }
+        }
+        let mut status = None;
+        let decoder = cfg.sim.dbc.as_ref().and_then(|p| {
+            match std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| dbc::Dbc::parse(&String::from_utf8_lossy(&b))) {
+                Ok(d) => Some(dbc::Decoder::new(d, p.file_name().unwrap_or_default().to_string_lossy().into_owned())),
+                Err(e) => {
+                    status = Some(format!("DBC {}: {e}", p.display()));
+                    None
+                }
+            }
+        });
+        let mut shots: Vec<(u64, PathBuf)> = cfg.image.iter().map(|i| (i.at_ns(), i.file.clone())).collect();
+        shots.sort_by_key(|s| s.0);
+        let clips = cfg
+            .video
+            .iter()
+            .map(|v| Clip {
+                file: v.file.clone(),
+                start: config::secs_ns(v.start),
+                stop: config::secs_ns(v.stop),
+                fps: v.fps.clamp(1, 120),
+                scaled: v.scaled,
+                video: None,
+                next: config::secs_ns(v.start),
+                wall0: None,
+                done: false,
+            })
+            .collect();
+        let mut view = Self {
+            session: Session::stopped(),
+            elf: cfg.sim.elf[0].clone(),
             can_custom: match &can {
                 CanBind::Iface(i) => i.clone(),
                 _ => "slcan0".into(),
@@ -856,20 +1278,46 @@ impl View {
             can_bind: can,
             texture,
             show_can: true,
-            can_popped: false,
-            decoder: None,
+            can_popped: true,
+            rotation: 0,
+            decoder,
             can_raw: false,
             can_diff: false,
             pot: 2048,
             sent_pot: None,
             switches: [false; 2],
-            record_to,
+            record: cfg.record,
             peers,
-            gdb: gdb.is_some(),
-            gdb_port: gdb.unwrap_or(1234),
+            gdb: cfg.sim.gdb.is_some(),
+            gdb_port: cfg.sim.gdb.unwrap_or(1234),
+            speed: cfg.sim.speed,
+            max: cfg.sim.max,
+            cal_cfg: cfg.calibration,
+            shots,
+            clips,
+            scaled: true,
+            in_flight: false,
+            hold: None,
+            stop_at: cfg.sim.stop_at.map(config::secs_ns),
+            stopped_at_end: false,
+            exit: cfg.sim.exit,
+            exiting: false,
+            finishing: Vec::new(),
+            plot,
+            show_plot: cfg.plot.show,
         };
-        if autostart && view.record_to.is_some() {
-            view.start_recording();
+        if cfg.sim.start {
+            // Hold at the first capture before the first quantum runs.
+            let hold = view.next_hold();
+            view.start_session();
+            view.hold = hold;
+            view.session.ctrl.update(|s| s.hold_at = hold);
+            if view.record.is_some() {
+                view.start_recording();
+            }
+        }
+        if let Some(s) = status {
+            set_status(&view.session.board, s);
         }
         view
     }
@@ -884,8 +1332,9 @@ impl eframe::App for View {
             .lock()
             .expect("board lock")
             .clone_lights();
+        self.capture_begin(ctx, board.t);
         self.menu_bar(ctx);
-        self.tool_bar(ctx, board.t);
+        self.tool_bar(ctx, board.t, board.speedup);
         self.input_bar(ctx);
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.label(&board.status);
@@ -895,6 +1344,29 @@ impl eframe::App for View {
             frames.iter().for_each(|f| d.feed(f));
         }
         self.can_window(ctx);
+        if self.show_plot {
+            egui::SidePanel::right("plot")
+                .resizable(true)
+                .default_width(ctx.content_rect().width() * 0.38)
+                .min_width(260.0)
+                .show(ctx, |ui| {
+                    let b = self.session.board.lock().expect("board lock");
+                    self.plot.learn(&b.cal);
+                    ui.horizontal(|ui| {
+                        ui.strong("Channels");
+                        ui.add(
+                            egui::DragValue::new(&mut self.plot.window)
+                                .range(0.01..=HIST as f64 / 1000.0)
+                                .speed(0.1)
+                                .suffix(" s"),
+                        )
+                        .on_hover_text("Time across the plot");
+                    });
+                    self.plot.table(ui, &b.hist, &b.cal);
+                    ui.separator();
+                    self.plot.draw(ui, &b.hist, &b.cal, b.t as f64 / 1e9);
+                });
+        }
         if self.show_can && !self.can_popped {
             // Docked under the board; drag the top edge to resize it.
             egui::TopBottomPanel::bottom("can")
@@ -906,17 +1378,35 @@ impl eframe::App for View {
         }
         egui::CentralPanel::default().show(ctx, |ui| {
             let available = ui.available_size();
-            let image_size = self.texture.size_vec2();
+            let rot = self.rotation;
+            let mut image_size = self.texture.size_vec2();
+            if rot % 2 == 1 {
+                image_size = egui::vec2(image_size.y, image_size.x);
+            }
             let scale = (available.x / image_size.x).min(available.y / image_size.y);
             let size = image_size * scale;
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-            ui.painter().image(
-                self.texture.id(),
-                rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
-            let center = rect.min + rect.size() * egui::vec2(D7_X, D7_Y);
+            // Image fraction (x, y) to a point on screen, turned `rot`
+            // quarter turns clockwise.
+            let at = |v: egui::Vec2| {
+                let (mut x, mut y) = (v.x, v.y);
+                for _ in 0..rot {
+                    (x, y) = (1.0 - y, x);
+                }
+                rect.min + rect.size() * egui::vec2(x, y)
+            };
+            let mut mesh = egui::Mesh::with_texture(self.texture.id());
+            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: at(egui::vec2(x, y)),
+                    uv: egui::pos2(x, y),
+                    color: egui::Color32::WHITE,
+                });
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            ui.painter().add(egui::Shape::mesh(mesh));
+            let center = at(egui::vec2(D7_X, D7_Y));
             let radius = (rect.width().min(rect.height()) * 0.012).max(6.0);
             paint_channel(
                 ui,
@@ -941,9 +1431,10 @@ impl eframe::App for View {
             );
             // One LED per J1 pad, a little under half the pin pitch wide so
             // neighbours never overlap. Lit when its pad is high and PB6 low.
-            let pitch = rect.width() * 15.7 / 746.0;
+            let board_w = if rot % 2 == 1 { rect.height() } else { rect.width() };
+            let pitch = board_w * 15.7 / 746.0;
             for (i, (_, _, x, y, c)) in J1_LEDS.iter().enumerate() {
-                let center = rect.min + rect.size() * egui::vec2(*x, *y);
+                let center = at(egui::vec2(*x, *y));
                 let on = board.j1[i] && board.j1_return_low;
                 ui.painter().circle_stroke(
                     center,
@@ -966,11 +1457,20 @@ impl eframe::App for View {
                 }
             }
         });
+        self.capture_end(ctx, board.t);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.session.ctrl.shutdown();
-        self.save_cli_recording();
+        self.save_cfg_recording();
+        for i in 0..self.clips.len() {
+            if !self.clips[i].done {
+                self.finish_clip(i);
+            }
+        }
+        for h in self.finishing.drain(..) {
+            let _ = h.join();
+        }
     }
 }
 
@@ -984,6 +1484,7 @@ impl Board {
             j1_return_low: self.j1_return_low,
             status: self.status.clone(),
             t: self.t,
+            speedup: self.speedup,
             ..Default::default()
         }
     }
@@ -1057,8 +1558,15 @@ fn paint_channel(ui: &egui::Ui, center: egui::Pos2, radius: f32, on: bool, color
     ui.painter().circle_filled(center, radius, color);
 }
 
-fn run_qemu(board: Arc<Mutex<Board>>, ctrl: Arc<Ctrl>, elf: PathBuf, can: CanBind, gdb: Option<u16>) {
-    let result = run_qemu_inner(&board, &ctrl, &elf, &can, gdb);
+fn run_qemu(
+    board: Arc<Mutex<Board>>,
+    ctrl: Arc<Ctrl>,
+    elf: PathBuf,
+    can: CanBind,
+    gdb: Option<u16>,
+    snoop: Option<xcp::Snoop>,
+) {
+    let result = run_qemu_inner(&board, &ctrl, &elf, &can, gdb, snoop);
     if !ctrl.quitting() {
         match result {
             Err(err) => set_status(&board, err),
@@ -1074,6 +1582,7 @@ fn run_qemu_inner(
     elf: &Path,
     can: &CanBind,
     gdb: Option<u16>,
+    snoop: Option<xcp::Snoop>,
 ) -> Result<(), String> {
     let qemu = qemu_path();
     if !qemu.is_file() {
@@ -1166,7 +1675,7 @@ fn run_qemu_inner(
         _dir: tempfile_dir::Dir(dir),
     };
     let can_board = Arc::clone(board);
-    thread::spawn(move || tail_can(&can_path, &can_board));
+    thread::spawn(move || tail_can(&can_path, &can_board, snoop));
 
     let qmp = connect_unix(&qmp_path).map_err(|err| qemu_failure(ctrl, &qemu_log, err))?;
     let hash = map_hash(qmp)?;
@@ -1224,6 +1733,9 @@ fn run_qemu_inner(
     set_status(board, "harness ready");
 
     let mut origin: Option<(u64, Instant)> = None;
+    let mut pace_gen = u64::MAX;
+    // (virtual ns, wall) at the start of the speed measurement.
+    let mut meter: Option<(u64, Instant)> = None;
     for line in lines {
         let line = line.map_err(|e| e.to_string())?;
         let msg: Value = match serde_json::from_str(&line) {
@@ -1266,17 +1778,42 @@ fn run_qemu_inner(
                     if let Some(rec) = b.rec.as_mut() {
                         rec.samples.push(sample);
                     }
+                    if b.hist.len() >= HIST {
+                        b.hist.pop_front();
+                    }
+                    b.hist.push_back(sample);
                 }
-                match ctrl.wait_turn() {
+                let (speed, max, gen) = ctrl.pace();
+                if gen != pace_gen {
+                    pace_gen = gen;
+                    origin = None;
+                    meter = None;
+                }
+                let before = Instant::now();
+                match ctrl.wait_turn(t) {
                     None => break,
-                    // Real-time pacing starts over after a stop.
-                    Some(true) => origin = Some((t, Instant::now())),
+                    // Pacing starts over after a stop or a capture hold.
+                    Some(true) => {
+                        origin = Some((t, Instant::now()));
+                        if before.elapsed() > Duration::from_millis(250) {
+                            meter = None;
+                        }
+                    }
                     Some(false) => {}
                 }
-                let start = *origin.get_or_insert((t, Instant::now()));
-                let due = start.1 + Duration::from_nanos(t.saturating_sub(start.0));
-                if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                    thread::sleep(wait);
+                if !max {
+                    let start = *origin.get_or_insert((t, Instant::now()));
+                    let virt = t.saturating_sub(start.0) as f64 / 1e9;
+                    let due = start.1 + Duration::from_secs_f64(virt / speed);
+                    if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                        thread::sleep(wait);
+                    }
+                }
+                let m = *meter.get_or_insert((t, Instant::now()));
+                let wall = m.1.elapsed().as_secs_f64();
+                if wall >= 0.5 {
+                    board.lock().expect("board lock").speedup = t.saturating_sub(m.0) as f64 / 1e9 / wall;
+                    meter = Some((t, Instant::now()));
                 }
                 let sync_seq = msg.get("seq").and_then(Value::as_i64).unwrap_or(0);
                 ctrl.send(json!({"type": "CONTINUE", "ref": sync_seq}))?;
@@ -1304,7 +1841,7 @@ fn run_qemu_inner(
 
 /// Follows the can-host-candump log and appends each frame to the board.
 /// The log is closed when QEMU exits and the temporary directory goes away.
-fn tail_can(path: &Path, board: &Arc<Mutex<Board>>) {
+fn tail_can(path: &Path, board: &Arc<Mutex<Board>>, mut snoop: Option<xcp::Snoop>) {
     let start = Instant::now();
     let file = loop {
         match std::fs::File::open(path) {
@@ -1333,6 +1870,22 @@ fn tail_can(path: &Path, board: &Arc<Mutex<Board>>) {
                     }
                     board.can.push(text);
                     if let Some(f) = dbc::parse_log_frame(line.trim_end()) {
+                        // Calibration reads and changes, stamped with virtual time.
+                        if let Some(s) = snoop.as_mut() {
+                            for mut e in s.feed(&f) {
+                                e.t = board.t;
+                                if let Some(rec) = board.rec.as_mut() {
+                                    rec.cal.push(e.clone());
+                                }
+                                board.status = format!(
+                                    "calibration {} {} = {}",
+                                    e.name,
+                                    if e.write { "changed" } else { "read" },
+                                    e.value
+                                );
+                                board.cal.push(e);
+                            }
+                        }
                         if board.frames.len() >= CAN_LINES {
                             board.frames.drain(..CAN_LINES / 10);
                         }

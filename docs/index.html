@@ -97,7 +97,7 @@
 sudo ip link add dev vcan0 type vcan
 sudo ip link set up vcan0</code></pre></li>
     <li><strong>Open the ELF in the board view.</strong>
-<pre><code>devkit-mpc5744p-sil Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf --can vcan0</code></pre>
+<pre><code>devkit-mpc5744p-sil examples/full.toml</code></pre>
     Or start it bare and use <em>File → Load ELF…</em>. After a rebuild, <em>File → Reload</em> restarts with the new image.</li>
     <li><strong>Check the behaviour.</strong> Each 1 ms quantum is held until wall-clock time catches up with virtual time,
     so blink rates look exactly as they will on hardware. <em>Stop</em> freezes the core; <em>Step</em> advances one quantum;
@@ -117,12 +117,12 @@ cansend vcan0 123#0102030405060708</code></pre></li>
   <h2>Install</h2>
   <p>Requires Rust and the e200 QEMU fork at <code>/opt/e200-toolchain/bin/qemu-system-ppc</code> (machine <code>devkit-mpc5744p</code>, core e200z4251n3).</p>
 <pre><code>make install          # builds and installs to ~/.local/bin
-devkit-mpc5744p-sil [ELF] [--can auto|off|IFACE]</code></pre>
-  <p><code>--can auto</code> (the default) binds <code>can0</code> if present, else <code>vcan0</code>; <code>off</code> runs without a bus.</p>
+devkit-mpc5744p-sil [CONFIG.toml]</code></pre>
+  <p><code>[sim] can = "auto"</code> (the default) binds <code>can0</code> if present, else <code>vcan0</code>; <code>off</code> runs without a bus.</p>
 
   <h2>Run it from the web</h2>
   <p>The board view also runs in the browser. QEMU still runs on a host, under the bridge:</p>
-  <pre><code>devkit-mpc5744p-sil Hello_World_FreeRTOS.elf --serve 127.0.0.1:8765</code></pre>
+  <pre><code>devkit-mpc5744p-sil examples/serve.toml</code></pre>
   <p>Then open <a href="sil/">the web SIL</a>. It connects to <code>ws://localhost:8765</code>;
   add <code>?bridge=ws://HOST:PORT</code> to use another host.</p>
 

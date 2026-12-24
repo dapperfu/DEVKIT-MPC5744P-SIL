@@ -21,7 +21,7 @@ use tungstenite::{Message, WebSocket};
 use crate::{CanBind, Session};
 
 pub fn serve(addr: &str, elf: PathBuf, can: CanBind) -> std::io::Result<()> {
-    let session = Arc::new(Session::start(elf, can, None));
+    let session = Arc::new(Session::start(elf, can, None, None));
     let listener = TcpListener::bind(addr)?;
     eprintln!("SIL bridge listening on ws://{}", listener.local_addr()?);
     for stream in listener.incoming() {

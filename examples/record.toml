@@ -1,0 +1,21 @@
+# Record signals and XCP calibrations for 30 s as MDF4 and HDF5, then close.
+# Open out/record.h5 with examples/read_h5.py or examples/read_h5.m.
+#   devkit-mpc5744p-sil examples/record.toml
+
+[sim]
+elf = "../Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf"
+can = "vcan0"         # an XCP master on vcan0 can calibrate while this runs
+stop_at = 30.0
+exit = true
+
+[record]
+file = "out/record"
+formats = ["mf4", "h5"]
+calibrations = true
+
+[calibration]
+cmd_id = 0x7E0
+res_id = 0x7E1
+
+[plot]
+signals = [{ name = "RV1", axis = "L1" }]

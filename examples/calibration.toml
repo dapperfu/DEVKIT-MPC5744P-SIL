@@ -1,0 +1,22 @@
+# The FreeRTOS_XCP example: watch its calibrations (led_*_enable) while an
+# XCP master such as xcp-client changes them on vcan0. The calibrations show
+# up as channels in the plot table and in the recording.
+#   devkit-mpc5744p-sil examples/calibration.toml
+
+[sim]
+elf = "../../qemu-eabivle-sil/third-party/DEVKIT-MPC5744P-Examples/examples/applications/FreeRTOS_XCP_MPC5744P/FreeRTOS_XCP_MPC5744P.elf"
+can = "vcan0"
+
+[record]
+file = "out/xcp"
+
+[calibration]         # A2L defaults to the ELF's .a2l
+cmd_id = 0x7E0
+res_id = 0x7E1
+
+[plot]
+signals = [
+  { name = "led_red_enable",   axis = "L1" },
+  { name = "led_green_enable", axis = "L2" },
+  { name = "RV1",              axis = "R1" },
+]

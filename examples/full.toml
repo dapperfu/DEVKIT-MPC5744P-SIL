@@ -1,0 +1,45 @@
+# Every setting, with its default. Paths are relative to this file.
+# Run: devkit-mpc5744p-sil examples/full.toml
+
+[sim]
+elf = "../Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf"  # or a list: one board per ELF
+can = "auto"          # "auto" (can0, else vcan0), "off", or an interface such as "vcan0"
+# gdb = 1234          # QEMU gdbstub port; further boards get the next ports
+start = true          # start QEMU when the window opens
+speed = 1.0           # multiple of real time: 2.0 = twice as fast
+max = false           # as fast as the host allows (speed is ignored)
+# stop_at = 20.0      # stop at this virtual time, in seconds
+exit = false          # close once stop_at is reached and all captures are written
+# dbc = "board.dbc"   # load into the CAN view
+
+[record]              # leave out to not record at start
+file = "out/run"      # each format adds its extension: out/run.mf4, out/run.h5
+formats = ["mf4", "h5"]
+calibrations = true   # XCP calibration reads and changes
+
+[calibration]
+# a2l = "board.a2l"   # default: the ELF with .a2l
+cmd_id = 0x7E0        # XCP on CAN: master -> board
+res_id = 0x7E1        #             board -> master
+
+[plot]
+show = true
+window = 10.0         # seconds across the plot
+signals = [
+  { name = "RV1",      axis = "L1" },
+  { name = "D7_red",   axis = "R1" },
+  { name = "D7_green", axis = "R2" },
+]
+
+# Images: [image] for one, [[image]] for several. time (s) or step (1 ms quanta).
+[[image]]
+file = "out/t10.png"
+time = 10.0
+
+# Videos: .webm (VP9) or .mp4 (H.264).
+[[video]]
+file = "out/t5-10.webm"
+start = 5.0
+stop = 10.0
+fps = 30
+scaled = true         # frames on virtual time: plays at 1x whatever the run speed

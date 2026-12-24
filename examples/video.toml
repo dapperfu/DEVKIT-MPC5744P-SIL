@@ -1,0 +1,34 @@
+# Run at 4x. Save 5 s to 10 s of virtual time as a WebM that plays at 1x
+# (scaled), and 10 s to 20 s as an MP4 at wall-clock speed, which plays 4x
+# fast (2.5 s long). Then close. A scaled video holds the run at each frame,
+# so give an unscaled one its own span.
+#   devkit-mpc5744p-sil examples/video.toml
+
+[sim]
+elf = "../Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf"
+can = "off"
+speed = 4.0
+stop_at = 20.0
+exit = true
+
+[plot]
+window = 5.0
+signals = [
+  { name = "D7_red",   axis = "L1" },
+  { name = "D7_green", axis = "L2" },
+  { name = "D7_blue",  axis = "R1" },
+  { name = "RV1",      axis = "R2" },
+]
+
+[[video]]
+file = "out/clip_1x.webm"
+start = 5.0
+stop = 10.0
+fps = 30
+scaled = true
+
+[[video]]
+file = "out/clip_4x.mp4"
+start = 10.0
+stop = 20.0
+scaled = false        # follows the wall clock: plays 4x fast
