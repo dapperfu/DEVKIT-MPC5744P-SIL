@@ -363,7 +363,10 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 820.0]),
         ..Default::default()
     };
-    let title = format!("DEVKIT-MPC5744P - {}", elf.file_stem().unwrap_or_default().to_string_lossy());
+    let title = format!(
+        "devkit-sil: {}",
+        elf.file_name().unwrap_or_default().to_string_lossy()
+    );
     let result = eframe::run_native(
         &title,
         native,
@@ -381,14 +384,25 @@ struct Session {
 }
 
 impl Session {
-    fn start(elf: PathBuf, can: CanBind, gdb: Option<u16>, snoop: Option<xcp::Snoop>) -> Self {
+    fn start(
+        elf: PathBuf,
+        can: CanBind,
+        gdb: Option<u16>,
+        snoop: Option<xcp::Snoop>,
+        attach: Option<(PathBuf, PathBuf)>,
+    ) -> Self {
+        let status = if attach.is_some() {
+            format!("attaching to {}", elf.display())
+        } else {
+            format!("starting QEMU with {}", elf.display())
+        };
         let board = Arc::new(Mutex::new(Board {
-            status: format!("starting QEMU with {}", elf.display()),
+            status,
             ..Default::default()
         }));
         let ctrl = Arc::new(Ctrl::new());
         let (b, c) = (Arc::clone(&board), Arc::clone(&ctrl));
-        thread::spawn(move || run_qemu(b, c, elf, can, gdb, snoop));
+        thread::spawn(move || run_qemu(b, c, elf, can, gdb, snoop, attach));
         Self { board, ctrl }
     }
 
@@ -463,6 +477,8 @@ struct View {
     /// QEMU is started with its gdbstub on `gdb_port`.
     gdb: bool,
     gdb_port: u16,
+    /// `[sim] attach` and `[sim] qmp`: connect to a machine already running.
+    attach: Option<(PathBuf, PathBuf)>,
     /// Run speed, a multiple of real time, and run-as-fast-as-possible.
     speed: f64,
     max: bool,
@@ -524,6 +540,7 @@ impl View {
             self.can_bind.clone(),
             self.gdb.then_some(self.gdb_port),
             self.snoop(),
+            self.attach.clone(),
         );
         self.push_pace();
         self.hold = None;
@@ -1290,6 +1307,10 @@ impl View {
             peers,
             gdb: cfg.sim.gdb.is_some(),
             gdb_port: cfg.sim.gdb.unwrap_or(1234),
+            attach: match (cfg.sim.attach.clone(), cfg.sim.qmp.clone()) {
+                (Some(sil), Some(qmp)) => Some((sil, qmp)),
+                _ => None,
+            },
             speed: cfg.sim.speed,
             max: cfg.sim.max,
             cal_cfg: cfg.calibration,
@@ -1565,8 +1586,9 @@ fn run_qemu(
     can: CanBind,
     gdb: Option<u16>,
     snoop: Option<xcp::Snoop>,
+    attach: Option<(PathBuf, PathBuf)>,
 ) {
-    let result = run_qemu_inner(&board, &ctrl, &elf, &can, gdb, snoop);
+    let result = run_qemu_inner(&board, &ctrl, &elf, &can, gdb, snoop, attach);
     if !ctrl.quitting() {
         match result {
             Err(err) => set_status(&board, err),
@@ -1576,6 +1598,11 @@ fn run_qemu(
     ctrl.shutdown();
 }
 
+/// Purpose: Open the board window on a machine a test already started.
+/// Rationale: Pytest owns QEMU; the GUI must not spawn a second process.
+/// Assumptions: `[sim] attach` and `[sim] qmp` name sockets that already exist.
+/// Constraints: QEMU still accepts one SIL chardev client.
+/// Reference: Req: SRS106, plans/20261224_225301_sil-tools-pytest-suite-gaps.md
 fn run_qemu_inner(
     board: &Arc<Mutex<Board>>,
     ctrl: &Ctrl,
@@ -1583,99 +1610,111 @@ fn run_qemu_inner(
     can: &CanBind,
     gdb: Option<u16>,
     snoop: Option<xcp::Snoop>,
+    attach: Option<(PathBuf, PathBuf)>,
 ) -> Result<(), String> {
-    let qemu = qemu_path();
-    if !qemu.is_file() {
-        return Err(format!("QEMU is not at {} (set E200_QEMU)", qemu.display()));
-    }
-    if !elf.is_file() {
-        return Err(format!("ELF is not at {}", elf.display()));
-    }
-    static SESSION: AtomicU32 = AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "devkit-sil-{}-{}",
-        std::process::id(),
-        SESSION.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let sil_path = dir.join("sil.sock");
-    let qmp_path = dir.join("qmp.sock");
-    let can_path = dir.join("can0.log");
-    // A missing interface is reported but does not stop the simulation.
-    let (host_if, can_note) = match can.resolve() {
-        Ok(Some(i)) => (Some(i.clone()), format!("CAN bridged to {i}")),
-        Ok(None) => (None, String::new()),
-        Err(e) => (None, e),
-    };
-    let mut cmd = Command::new(&qemu);
-    cmd.args(["-object", "can-bus,id=canbus0"]);
-    // The host backends must come after the bus they link to.
-    if let Some(i) = &host_if {
-        cmd.args([
-            "-object",
-            &format!("can-host-socketcan,id=canhost0,if={i},canbus=canbus0"),
-        ]);
-    }
-    if let Some(port) = gdb {
-        cmd.args(["-gdb", &format!("tcp::{port}")]);
-    }
-    let mut child = cmd
-        .args([
-            "-display",
-            "none",
-            "-M",
-            "devkit-mpc5744p,sil=sil,sil-strict=on,canbus0=canbus0",
-            "-object",
-            &format!(
-                "can-host-candump,id=canlog0,file={},if=can0,canbus=canbus0",
-                can_path.display()
-            ),
-            "-chardev",
-            &format!(
-                "socket,id=sil,path={},server=on,wait=off",
-                sil_path.display()
-            ),
-            "-qmp",
-            &format!("unix:{},server=on,wait=off", qmp_path.display()),
-            "-icount",
-            "shift=4,sleep=off",
-            "-kernel",
-        ])
-        .arg(elf)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not start {}: {e}", qemu.display()))?;
-
-    let stderr = child.stderr.take();
     let qemu_log = Arc::new(Mutex::new(String::new()));
-    let err_board = Arc::clone(board);
-    let err_log = Arc::clone(&qemu_log);
-    if let Some(stderr) = stderr {
-        thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                if !line.is_empty() {
-                    *err_log.lock().expect("qemu log") = line.clone();
-                    set_status(&err_board, line);
-                }
-            }
-        });
-    }
+    let (sil_path, qmp_path, _held) = if let Some((sil, qmp)) = attach {
+        if !sil.exists() {
+            return Err(format!("SIL socket is not at {}", sil.display()));
+        }
+        if !qmp.exists() {
+            return Err(format!("QMP socket is not at {}", qmp.display()));
+        }
+        (sil, qmp, None)
+    } else {
+        let qemu = qemu_path();
+        if !qemu.is_file() {
+            return Err(format!("QEMU is not at {} (set E200_QEMU)", qemu.display()));
+        }
+        if !elf.is_file() {
+            return Err(format!("ELF is not at {}", elf.display()));
+        }
+        static SESSION: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "devkit-sil-{}-{}",
+            std::process::id(),
+            SESSION.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let sil_path = dir.join("sil.sock");
+        let qmp_path = dir.join("qmp.sock");
+        let can_path = dir.join("can0.log");
+        // A missing interface is reported but does not stop the simulation.
+        let (host_if, can_note) = match can.resolve() {
+            Ok(Some(i)) => (Some(i.clone()), format!("CAN bridged to {i}")),
+            Ok(None) => (None, String::new()),
+            Err(e) => (None, e),
+        };
+        let mut cmd = Command::new(&qemu);
+        cmd.args(["-object", "can-bus,id=canbus0"]);
+        // The host backends must come after the bus they link to.
+        if let Some(i) = &host_if {
+            cmd.args([
+                "-object",
+                &format!("can-host-socketcan,id=canhost0,if={i},canbus=canbus0"),
+            ]);
+        }
+        if let Some(port) = gdb {
+            cmd.args(["-gdb", &format!("tcp::{port}")]);
+        }
+        let mut child = cmd
+            .args([
+                "-display",
+                "none",
+                "-M",
+                "devkit-mpc5744p,sil=sil,sil-strict=on,canbus0=canbus0",
+                "-object",
+                &format!(
+                    "can-host-candump,id=canlog0,file={},if=can0,canbus=canbus0",
+                    can_path.display()
+                ),
+                "-chardev",
+                &format!(
+                    "socket,id=sil,path={},server=on,wait=off",
+                    sil_path.display()
+                ),
+                "-qmp",
+                &format!("unix:{},server=on,wait=off", qmp_path.display()),
+                "-icount",
+                "shift=4,sleep=off",
+                "-kernel",
+            ])
+            .arg(elf)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("could not start {}: {e}", qemu.display()))?;
 
-    *ctrl.child.lock().expect("child lock") = Some(child);
-    if !can_note.is_empty() {
-        set_status(board, can_note);
-    }
-    if ctrl.quitting() {
-        return Ok(());
-    }
-    let _held = Sim {
-        _dir: tempfile_dir::Dir(dir),
+        let stderr = child.stderr.take();
+        let err_board = Arc::clone(board);
+        let err_log = Arc::clone(&qemu_log);
+        if let Some(stderr) = stderr {
+            thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    if !line.is_empty() {
+                        *err_log.lock().expect("qemu log") = line.clone();
+                        set_status(&err_board, line);
+                    }
+                }
+            });
+        }
+
+        *ctrl.child.lock().expect("child lock") = Some(child);
+        if !can_note.is_empty() {
+            set_status(board, can_note);
+        }
+        if ctrl.quitting() {
+            return Ok(());
+        }
+        let held = Sim {
+            _dir: tempfile_dir::Dir(dir),
+        };
+        let can_board = Arc::clone(board);
+        thread::spawn(move || tail_can(&can_path, &can_board, snoop));
+        (sil_path, qmp_path, Some(held))
     };
-    let can_board = Arc::clone(board);
-    thread::spawn(move || tail_can(&can_path, &can_board, snoop));
 
     let qmp = connect_unix(&qmp_path).map_err(|err| qemu_failure(ctrl, &qemu_log, err))?;
     let hash = map_hash(qmp)?;
