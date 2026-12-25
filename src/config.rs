@@ -60,6 +60,10 @@ pub struct Sim {
     pub exit: bool,
     /// A DBC to load into the CAN view.
     pub dbc: Option<PathBuf>,
+    /// Existing SIL Unix socket. When set, the GUI does not start QEMU.
+    pub attach: Option<PathBuf>,
+    /// QMP Unix socket of the machine named by `attach`.
+    pub qmp: Option<PathBuf>,
 }
 
 impl Default for Sim {
@@ -74,6 +78,8 @@ impl Default for Sim {
             stop_at: None,
             exit: false,
             dbc: None,
+            attach: None,
+            qmp: None,
         }
     }
 }
@@ -234,6 +240,8 @@ impl Config {
         };
         self.sim.elf.iter_mut().for_each(fix);
         self.sim.dbc.iter_mut().for_each(fix);
+        self.sim.attach.iter_mut().for_each(fix);
+        self.sim.qmp.iter_mut().for_each(fix);
         self.calibration.a2l.iter_mut().for_each(fix);
         if let Some(r) = &mut self.record {
             fix(&mut r.file);
@@ -262,6 +270,9 @@ impl Config {
         }
         if !(self.sim.speed > 0.0) {
             return Err("[sim] speed must be above 0".into());
+        }
+        if self.sim.attach.is_some() && self.sim.qmp.is_none() {
+            return Err("[sim] attach needs [sim] qmp".into());
         }
         Ok(())
     }
@@ -322,5 +333,18 @@ mod tests {
         assert_eq!(c.image.len(), 1);
         assert_eq!(c.video.len(), 2);
         assert_eq!(c.image[0].at_ns(), 1_000_000_000);
+    }
+
+    /// Verifies: SRS106
+    #[test]
+    fn attach_needs_qmp() {
+        let err = toml::from_str::<Config>("[sim]\nattach='/tmp/sil.sock'\n")
+            .unwrap()
+            .check()
+            .unwrap_err();
+        assert!(err.contains("qmp"));
+        let c: Config = toml::from_str("[sim]\nattach='/tmp/sil.sock'\nqmp='/tmp/qmp.sock'\n").unwrap();
+        c.check().unwrap();
+        assert_eq!(c.sim.attach.as_deref(), Some(Path::new("/tmp/sil.sock")));
     }
 }
