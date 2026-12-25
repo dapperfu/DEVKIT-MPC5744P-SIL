@@ -1,0 +1,8 @@
+# Attach to a machine a test already started. The GUI does not spawn QEMU.
+#   devkit-mpc5744p-sil examples/attach.toml
+
+[sim]
+elf = "../../qemu-eabivle-sil/third-party/DEVKIT-MPC5744P-Examples/examples/basics/Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf"
+attach = "/tmp/sil.sock"
+qmp = "/tmp/qmp.sock"
+can = "off"
