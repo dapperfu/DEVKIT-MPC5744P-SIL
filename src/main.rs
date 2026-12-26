@@ -25,11 +25,20 @@ use record::{CalEvent, Recording, Sample};
 
 /// The e200 fork's emulator. The fork builds the DEVKIT boards into the
 /// e200-softmmu target only, and the installed toolchain's qemu-system-ppc
-/// predates its XOSC, PLLDIG and MC_ME models. E200_QEMU overrides the path.
-const QEMU_DEFAULT: &str = "/projects/qemu/qemu-powerpc-e200-eabi/build/qemu-system-e200";
+/// predates its XOSC, PLLDIG and MC_ME models. It is looked up on PATH;
+/// E200_QEMU overrides it with an explicit path.
+const QEMU_DEFAULT: &str = "qemu-system-e200";
 
 fn qemu_path() -> PathBuf {
-    std::env::var_os("E200_QEMU").map_or_else(|| PathBuf::from(QEMU_DEFAULT), PathBuf::from)
+    if let Some(p) = std::env::var_os("E200_QEMU") {
+        return PathBuf::from(p);
+    }
+    std::env::var_os("PATH")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .map(|d| d.join(QEMU_DEFAULT))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(QEMU_DEFAULT))
 }
 const BOARD_JPEG: &[u8] = include_bytes!("../assets/devkit-mpc5744p.jpg");
 
@@ -286,15 +295,23 @@ mod tempfile_dir {
     }
 }
 
-const USAGE: &str = "usage: devkit-mpc5744p-sil [CONFIG.toml]
+const USAGE: &str = "usage: devkit-mpc5744p-sil [CONFIG.toml | PROGRAM.elf]
 
 Every setting (ELFs, CAN, speed, recording, plot, images, video) is in the
 TOML file; see examples/ in the source tree. With no file, the
-Hello_World_FreeRTOS demo runs on CAN auto.";
+Hello_World_FreeRTOS demo runs on CAN auto; an ELF alone runs with the
+default settings.";
 
 /// Set on the processes started for the second and further ELFs: which
 /// ELF of the config this process runs.
 const BOARD_ENV: &str = "DEVKIT_SIL_BOARD";
+
+/// An ELF given in place of a config runs with the default settings.
+fn is_elf(p: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut m = [0u8; 4];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut m)).is_ok() && m == *b"\x7fELF"
+}
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -308,6 +325,11 @@ fn main() -> eframe::Result {
     }
     let path = args.first().map(PathBuf::from);
     let mut cfg = match &path {
+        Some(p) if is_elf(p) => {
+            let mut c = Config::default();
+            c.sim.elf.push(std::path::absolute(p).unwrap_or_else(|_| p.clone()));
+            c
+        }
         Some(p) => Config::load(p).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(2);
@@ -1624,7 +1646,7 @@ fn run_qemu_inner(
     } else {
         let qemu = qemu_path();
         if !qemu.is_file() {
-            return Err(format!("QEMU is not at {} (set E200_QEMU)", qemu.display()));
+            return Err(format!("QEMU is not at {} (put it on PATH or set E200_QEMU)", qemu.display()));
         }
         if !elf.is_file() {
             return Err(format!("ELF is not at {}", elf.display()));
