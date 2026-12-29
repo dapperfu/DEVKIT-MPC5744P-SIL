@@ -540,6 +540,15 @@ impl View {
         }
         #[cfg(windows)]
         win::quiet(&mut cmd);
+        // Point xcp-client at the CAN interface this board is bound to.
+        if let Ok(Some(iface)) = self.can_bind.resolve() {
+            let session = std::env::temp_dir()
+                .join(format!("devkit-sil-xcp-{}.toml", std::process::id()));
+            let text = format!("[connection]\ntransport = \"socketcan\"\ntarget = \"{iface}\"\n");
+            if std::fs::write(&session, text).is_ok() {
+                cmd.arg("--config").arg(&session);
+            }
+        }
         if let Err(e) = cmd.spawn() {
             self.session.board.lock().expect("board lock").status = format!("{exe}: {e}");
         }
@@ -1217,9 +1226,13 @@ impl View {
             }
             ui.separator();
             if ui.button("Load DBC…").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("CAN database", &["dbc", "DBC"])
-                    .pick_file()
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Load DBC")
+                    .add_filter("CAN database", &["dbc", "DBC"]);
+                if let Some(dir) = self.elf.parent() {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(path) = dialog.pick_file()
                 {
                     match std::fs::read(&path)
                         .map_err(|e| e.to_string())
