@@ -71,7 +71,10 @@ impl Video {
         };
         let [w, h] = first.size;
         let exe = std::env::var("FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
-        let mut child: Child = Command::new(&exe)
+        let mut cmd = Command::new(&exe);
+        #[cfg(windows)]
+        crate::win::quiet(&mut cmd);
+        let mut child: Child = cmd
             .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"])
             .args(["-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "-"])
             // yuv420p needs even sides.

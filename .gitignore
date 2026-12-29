@@ -1,5 +1,7 @@
 /target/
 /devkit-mpc5744p-sil
+/devkit-mpc5744p-sil.exe
+/build/
 /Hello_World_FreeRTOS
 /docs/wasm/target/
 /docs/sil/.trunk-lock

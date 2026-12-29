@@ -3,6 +3,7 @@
 
 [sim]
 elf = "../../qemu-eabivle-sil/third-party/DEVKIT-MPC5744P-Examples/examples/basics/Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf"
+# Unix sockets, or "tcp:HOST:PORT" (the only form on Windows).
 attach = "/tmp/sil.sock"
 qmp = "/tmp/qmp.sock"
 can = "off"

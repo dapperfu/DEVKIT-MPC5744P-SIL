@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer};
 
+use crate::link::Endpoint;
+
 /// One table (`[image]`) or an array of tables (`[[image]]`).
 fn one_or_many<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
 where
@@ -60,10 +62,11 @@ pub struct Sim {
     pub exit: bool,
     /// A DBC to load into the CAN view.
     pub dbc: Option<PathBuf>,
-    /// Existing SIL Unix socket. When set, the GUI does not start QEMU.
-    pub attach: Option<PathBuf>,
-    /// QMP Unix socket of the machine named by `attach`.
-    pub qmp: Option<PathBuf>,
+    /// Existing SIL server, a Unix socket or tcp:HOST:PORT. When set, the GUI
+    /// does not start QEMU.
+    pub attach: Option<Endpoint>,
+    /// QMP server of the machine named by `attach`, in the same form.
+    pub qmp: Option<Endpoint>,
 }
 
 impl Default for Sim {
@@ -240,8 +243,11 @@ impl Config {
         };
         self.sim.elf.iter_mut().for_each(fix);
         self.sim.dbc.iter_mut().for_each(fix);
-        self.sim.attach.iter_mut().for_each(fix);
-        self.sim.qmp.iter_mut().for_each(fix);
+        for e in self.sim.attach.iter_mut().chain(&mut self.sim.qmp) {
+            if let Endpoint::Unix(p) = e {
+                fix(p);
+            }
+        }
         self.calibration.a2l.iter_mut().for_each(fix);
         if let Some(r) = &mut self.record {
             fix(&mut r.file);
@@ -345,6 +351,6 @@ mod tests {
         assert!(err.contains("qmp"));
         let c: Config = toml::from_str("[sim]\nattach='/tmp/sil.sock'\nqmp='/tmp/qmp.sock'\n").unwrap();
         c.check().unwrap();
-        assert_eq!(c.sim.attach.as_deref(), Some(Path::new("/tmp/sil.sock")));
+        assert_eq!(c.sim.attach, Some(Endpoint::Unix("/tmp/sil.sock".into())));
     }
 }

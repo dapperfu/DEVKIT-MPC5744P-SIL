@@ -3,8 +3,8 @@
 A Rust desktop view of the NXP DEVKIT-MPC5744P. Load the `.elf` you would
 flash, and it runs on the emulated e200z4 under QEMU. You can move the
 potentiometer slider, press SW1/SW2, watch the RGB LED D7 (red, green and
-blue channels), and exchange FlexCAN frames with host SocketCAN in a
-`candump`-style list.
+blue channels), and exchange FlexCAN frames with host SocketCAN, or with
+[vcan-rs](#windows) on Windows, in a `candump`-style list.
 
 ```bash
 devkit-mpc5744p-sil examples/full.toml
@@ -29,6 +29,42 @@ Captures land exactly on time: the harness holds at the step an image or
 video frame is due until the window has captured it. A `scaled` video takes
 frames on virtual time, so it plays at 1x whatever speed the run had; an
 unscaled one follows the wall clock. Videos need `ffmpeg` (`FFMPEG` overrides it).
+
+## Windows
+
+```powershell
+make win
+```
+
+This builds `build\win\bin\devkit-mpc5744p-sil.exe`, which runs on its own, and
+`build\win\devkit-mpc5744p-sil-<tag>_<date><time>[+dirty]-setup.exe`, which installs it.
+It needs Rust with the MSVC toolchain, and GNU make, CMake and NSIS from
+[MSYS2](https://www.msys2.org), with `usr\bin` and `ucrt64\bin` on the search path:
+`pacman -S make mingw-w64-ucrt-x86_64-{cmake,binutils,nsis}`.
+
+The installer proposes `C:\e200-toolchain`: the program goes to `bin`, beside
+`qemu-system-e200.exe`, and the examples to `share\devkit-mpc5744p-sil`. No administrator
+rights are needed. `setup.exe /S /D=C:\folder` asks nothing. `make install` only copies the
+program to `C:\e200-toolchain\bin` (`PREFIX` changes the folder).
+
+Windows has no SocketCAN. The CAN interfaces are those of
+vcan-rs, under the same names:
+
+1. Start **Virtual CAN Manager**, which starts the broker and the gateway, or run
+   `vcanctl up` and keep `vcan-gateway` running. Both are needed.
+2. Use `can = "vcan0"`, or choose the interface in the toolbar while QEMU is stopped.
+3. `vcanctl dump vcan0` shows the board's frames, and `vcanctl send vcan0 123#DEADBEEF`
+   sends one to it.
+
+As on Linux, `can = "auto"` takes `can0` first. If that is a started adapter, the
+simulated board transmits on the real bus.
+
+QEMU must have `can-host-socketcand` (`qemu-system-e200 -object help` lists it). Without it,
+or without vcan-rs, the simulation still runs, and the toolbar says why CAN is not connected.
+Only classical data frames pass, no remote or CAN FD frames.
+
+SIL and QMP use TCP on 127.0.0.1 instead of Unix sockets. `[sim] attach` and `qmp` take
+`tcp:HOST:PORT` for that, on Linux too.
 
 ## Toolbar
 

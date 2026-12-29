@@ -3,7 +3,6 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -16,18 +15,23 @@ use serde_json::{json, Value};
 mod capture;
 mod config;
 mod dbc;
+mod hostcan;
+mod link;
 mod plot;
 mod record;
 mod serve;
+#[cfg(windows)]
+mod win;
 mod xcp;
 use config::{Config, Format};
+use link::{Endpoint, Stream};
 use record::{CalEvent, Recording, Sample};
 
 /// The e200 fork's emulator. The fork builds the DEVKIT boards into the
 /// e200-softmmu target only, and the installed toolchain's qemu-system-ppc
-/// predates its XOSC, PLLDIG and MC_ME models. It is looked up on PATH;
-/// E200_QEMU overrides it with an explicit path.
-const QEMU_DEFAULT: &str = "qemu-system-e200";
+/// predates its XOSC, PLLDIG and MC_ME models. It is looked up on PATH, then
+/// beside this program; E200_QEMU overrides it with an explicit path.
+const QEMU_DEFAULT: &str = if cfg!(windows) { "qemu-system-e200.exe" } else { "qemu-system-e200" };
 
 fn qemu_path() -> PathBuf {
     if let Some(p) = std::env::var_os("E200_QEMU") {
@@ -36,6 +40,7 @@ fn qemu_path() -> PathBuf {
     std::env::var_os("PATH")
         .iter()
         .flat_map(std::env::split_paths)
+        .chain(std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)))
         .map(|d| d.join(QEMU_DEFAULT))
         .find(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from(QEMU_DEFAULT))
@@ -70,9 +75,9 @@ const CAN_LINES: usize = 5000;
 /// Samples kept for the plot: 60 s at one per 1 ms SYNC.
 const HIST: usize = 60_000;
 
-/// Where the board's CAN bus is bridged on the host, through QEMU's
-/// `can-host-socketcan` backend. `candump <iface>` then sees the frames, and an
-/// XCP master on the same interface can calibrate the target.
+/// Where the board's CAN bus is bridged on the host (see hostcan.rs).
+/// `candump <iface>`, or `vcanctl dump <iface>` on Windows, then sees the
+/// frames, and an XCP master on the same interface can calibrate the target.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum CanBind {
     Off,
@@ -94,41 +99,14 @@ impl CanBind {
     fn resolve(&self) -> Result<Option<String>, String> {
         match self {
             CanBind::Off => Ok(None),
-            CanBind::Iface(name) if iface_exists(name) => Ok(Some(name.clone())),
-            CanBind::Iface(name) => Err(missing_iface(name)),
+            CanBind::Iface(name) => hostcan::check(name).map(|()| Some(name.clone())),
             CanBind::Auto => ["can0", "vcan0"]
                 .into_iter()
-                .find(|n| iface_exists(n))
-                .map(|n| Some(n.to_string()))
-                .ok_or_else(|| missing_iface("vcan0")),
+                .find(|n| hostcan::check(n).is_ok())
+                .map_or_else(|| hostcan::check("vcan0").map(|()| "vcan0"), Ok)
+                .map(|n| Some(n.to_string())),
         }
     }
-}
-
-/// The CAN interfaces on the host (ARPHRD_CAN is type 280), sorted.
-fn can_ifaces() -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir("/sys/class/net")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            std::fs::read_to_string(e.path().join("type")).is_ok_and(|t| t.trim() == "280")
-        })
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    v.sort();
-    v
-}
-
-fn iface_exists(name: &str) -> bool {
-    Path::new("/sys/class/net").join(name).exists()
-}
-
-fn missing_iface(name: &str) -> String {
-    format!(
-        "CAN interface {name} does not exist; create it with: \
-         sudo modprobe vcan && sudo ip link add dev {name} type vcan && sudo ip link set up {name}"
-    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -147,6 +125,8 @@ struct Board {
     j1: [bool; 5],
     j1_return_low: bool,
     status: String,
+    /// What the CAN bus of the running QEMU is bridged to, or why it is not.
+    can_host: Option<Result<Option<String>, String>>,
     /// Virtual time of the last SYNC, in ns.
     t: u64,
     /// CAN frames in the `candump -ta` display format.
@@ -172,7 +152,7 @@ struct Ctrl {
     cv: Condvar,
     child: Mutex<Option<Child>>,
     /// The sil socket and the next harness `seq`, once HELLO has gone out.
-    sil: Mutex<Option<(UnixStream, i64)>>,
+    sil: Mutex<Option<(Stream, i64)>>,
 }
 
 struct CtrlState {
@@ -235,6 +215,10 @@ impl Ctrl {
     /// Ends the session: QEMU is killed, which closes the sil socket.
     fn shutdown(&self) {
         self.update(|s| s.quit = true);
+        self.kill();
+    }
+
+    fn kill(&self) {
         if let Some(mut child) = self.child.lock().expect("child lock").take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -278,8 +262,17 @@ impl Ctrl {
     }
 }
 
-struct Sim {
+/// Ends QEMU before the directory with its files is removed: Windows does
+/// not delete files that are open.
+struct Sim<'a> {
+    ctrl: &'a Ctrl,
     _dir: tempfile_dir::Dir,
+}
+
+impl Drop for Sim<'_> {
+    fn drop(&mut self) {
+        self.ctrl.kill();
+    }
 }
 
 mod tempfile_dir {
@@ -385,6 +378,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 820.0]),
         ..Default::default()
     };
+    #[cfg(windows)]
+    win::close_own_console();
     let title = format!(
         "devkit-sil: {}",
         elf.file_name().unwrap_or_default().to_string_lossy()
@@ -411,7 +406,7 @@ impl Session {
         can: CanBind,
         gdb: Option<u16>,
         snoop: Option<xcp::Snoop>,
-        attach: Option<(PathBuf, PathBuf)>,
+        attach: Option<(Endpoint, Endpoint)>,
     ) -> Self {
         let status = if attach.is_some() {
             format!("attaching to {}", elf.display())
@@ -500,7 +495,7 @@ struct View {
     gdb: bool,
     gdb_port: u16,
     /// `[sim] attach` and `[sim] qmp`: connect to a machine already running.
-    attach: Option<(PathBuf, PathBuf)>,
+    attach: Option<(Endpoint, Endpoint)>,
     /// Run speed, a multiple of real time, and run-as-fast-as-possible.
     speed: f64,
     max: bool,
@@ -543,6 +538,8 @@ impl View {
         for a in a2ls {
             cmd.arg("--a2l").arg(a);
         }
+        #[cfg(windows)]
+        win::quiet(&mut cmd);
         if let Err(e) = cmd.spawn() {
             self.session.board.lock().expect("board lock").status = format!("{exe}: {e}");
         }
@@ -929,7 +926,7 @@ impl View {
                     }
                 });
                 ui.menu_button("Settings", |ui| {
-                    ui.label("CAN bus on the host (socketcan)");
+                    ui.label(format!("CAN bus on the host ({})", hostcan::KIND));
                     let before = self.can_bind.clone();
                     let mut bind = before.clone();
                     ui.radio_value(&mut bind, CanBind::Auto, "Auto: can0 if present, else vcan0");
@@ -946,7 +943,7 @@ impl View {
                     match before.resolve() {
                         Ok(Some(i)) => ui.weak(format!("bound to {i}")),
                         Ok(None) => ui.weak("not bound"),
-                        Err(_) => ui.weak("interface missing"),
+                        Err(e) => ui.weak("interface missing").on_hover_text(e),
                     };
                     if bind != before {
                         self.can_bind = bind;
@@ -1121,11 +1118,12 @@ impl View {
                     // QEMU is stopped: the bus can be changed before it starts.
                     self.can_picker(ui);
                 } else {
-                    match self.can_bind.resolve() {
+                    let host = self.session.board.lock().expect("board lock").can_host.clone();
+                    match host.unwrap_or_else(|| self.can_bind.resolve()) {
                         Ok(Some(i)) => ui.label(format!("CAN ⇄ {i}")).on_hover_text("Stop QEMU to change the CAN bus"),
                         Ok(None) => ui.weak("CAN not bound"),
                         Err(e) => ui
-                            .colored_label(ui.visuals().warn_fg_color, "CAN interface missing")
+                            .colored_label(ui.visuals().warn_fg_color, "CAN not connected")
                             .on_hover_text(e),
                     };
                 }
@@ -1146,7 +1144,7 @@ impl View {
             .selected_text(text)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut bind, CanBind::Auto, "auto (can0, else vcan0)");
-                for name in can_ifaces() {
+                for name in hostcan::ifaces() {
                     let iface = CanBind::Iface(name.clone());
                     ui.selectable_value(&mut bind, iface, name);
                 }
@@ -1608,7 +1606,7 @@ fn run_qemu(
     can: CanBind,
     gdb: Option<u16>,
     snoop: Option<xcp::Snoop>,
-    attach: Option<(PathBuf, PathBuf)>,
+    attach: Option<(Endpoint, Endpoint)>,
 ) {
     let result = run_qemu_inner(&board, &ctrl, &elf, &can, gdb, snoop, attach);
     if !ctrl.quitting() {
@@ -1632,16 +1630,12 @@ fn run_qemu_inner(
     can: &CanBind,
     gdb: Option<u16>,
     snoop: Option<xcp::Snoop>,
-    attach: Option<(PathBuf, PathBuf)>,
+    attach: Option<(Endpoint, Endpoint)>,
 ) -> Result<(), String> {
     let qemu_log = Arc::new(Mutex::new(String::new()));
-    let (sil_path, qmp_path, _held) = if let Some((sil, qmp)) = attach {
-        if !sil.exists() {
-            return Err(format!("SIL socket is not at {}", sil.display()));
-        }
-        if !qmp.exists() {
-            return Err(format!("QMP socket is not at {}", qmp.display()));
-        }
+    let (sil_end, qmp_end, _held) = if let Some((sil, qmp)) = attach {
+        sil.check().map_err(|e| format!("SIL: {e}"))?;
+        qmp.check().map_err(|e| format!("QMP: {e}"))?;
         (sil, qmp, None)
     } else {
         let qemu = qemu_path();
@@ -1658,23 +1652,33 @@ fn run_qemu_inner(
             SESSION.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let sil_path = dir.join("sil.sock");
-        let qmp_path = dir.join("qmp.sock");
+        let held = Sim {
+            ctrl,
+            _dir: tempfile_dir::Dir(dir.clone()),
+        };
+        let (sil_end, qmp_end) = Endpoint::pair(&dir).map_err(|e| e.to_string())?;
         let can_path = dir.join("can0.log");
         // A missing interface is reported but does not stop the simulation.
-        let (host_if, can_note) = match can.resolve() {
+        let can_host = match can.resolve() {
+            Ok(Some(i)) => hostcan::ready(&qemu).map(|()| Some(i)),
+            other => other,
+        };
+        board.lock().expect("board lock").can_host = Some(can_host.clone());
+        let (host_if, can_note) = match can_host {
             Ok(Some(i)) => (Some(i.clone()), format!("CAN bridged to {i}")),
             Ok(None) => (None, String::new()),
-            Err(e) => (None, e),
+            Err(e) => {
+                eprintln!("CAN is not connected to the host: {e}");
+                (None, e)
+            }
         };
         let mut cmd = Command::new(&qemu);
+        #[cfg(windows)]
+        win::quiet(&mut cmd);
         cmd.args(["-object", "can-bus,id=canbus0"]);
         // The host backends must come after the bus they link to.
         if let Some(i) = &host_if {
-            cmd.args([
-                "-object",
-                &format!("can-host-socketcan,id=canhost0,if={i},canbus=canbus0"),
-            ]);
+            cmd.args(["-object", &hostcan::qemu_object(i)]);
         }
         if let Some(port) = gdb {
             cmd.args(["-gdb", &format!("tcp::{port}")]);
@@ -1691,12 +1695,11 @@ fn run_qemu_inner(
                     can_path.display()
                 ),
                 "-chardev",
-                &format!(
-                    "socket,id=sil,path={},server=on,wait=off",
-                    sil_path.display()
-                ),
-                "-qmp",
-                &format!("unix:{},server=on,wait=off", qmp_path.display()),
+                &format!("socket,id=sil,{}", sil_end.chardev()),
+                "-chardev",
+                &format!("socket,id=qmp,{}", qmp_end.chardev()),
+                "-mon",
+                "chardev=qmp,mode=control",
                 "-icount",
                 "shift=4,sleep=off",
                 "-kernel",
@@ -1730,17 +1733,14 @@ fn run_qemu_inner(
         if ctrl.quitting() {
             return Ok(());
         }
-        let held = Sim {
-            _dir: tempfile_dir::Dir(dir),
-        };
         let can_board = Arc::clone(board);
         thread::spawn(move || tail_can(&can_path, &can_board, snoop));
-        (sil_path, qmp_path, Some(held))
+        (sil_end, qmp_end, Some(held))
     };
 
-    let qmp = connect_unix(&qmp_path).map_err(|err| qemu_failure(ctrl, &qemu_log, err))?;
+    let qmp = qmp_end.connect().map_err(|err| qemu_failure(ctrl, &qemu_log, err))?;
     let hash = map_hash(qmp)?;
-    let sil = connect_unix(&sil_path)?;
+    let sil = sil_end.connect()?;
     let reader = BufReader::new(sil.try_clone().map_err(|e| e.to_string())?);
     *ctrl.sil.lock().expect("sil lock") = Some((sil, 0));
     let hello = |count: Vec<String>| {
@@ -1887,13 +1887,14 @@ fn run_qemu_inner(
             Some("READY") => set_status(board, "harness ready"),
             _ => {}
         }
+        // An attached machine has no child here; its end closes the socket.
         let exited = ctrl
             .child
             .lock()
             .expect("child lock")
             .as_mut()
-            .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_))));
-        if exited {
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
+        if exited || ctrl.quitting() {
             break;
         }
     }
@@ -2047,7 +2048,7 @@ fn pad_nets(ready: &Value) -> Vec<String> {
         .collect()
 }
 
-fn map_hash(mut qmp: UnixStream) -> Result<String, String> {
+fn map_hash(mut qmp: Stream) -> Result<String, String> {
     let mut reader = BufReader::new(qmp.try_clone().map_err(|e| e.to_string())?);
     let mut line = String::new();
     reader.read_line(&mut line).map_err(|e| e.to_string())?;
@@ -2070,25 +2071,10 @@ fn map_hash(mut qmp: UnixStream) -> Result<String, String> {
         .ok_or_else(|| format!("map-hash: {line}"))
 }
 
-fn send_line(stream: &mut UnixStream, value: &Value) -> Result<(), String> {
+fn send_line(stream: &mut Stream, value: &Value) -> Result<(), String> {
     let mut bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
     stream.write_all(&bytes).map_err(|e| e.to_string())
-}
-
-fn connect_unix(path: &Path) -> Result<UnixStream, String> {
-    let start = Instant::now();
-    let mut last = String::from("socket not ready");
-    while start.elapsed() < Duration::from_secs(5) {
-        match UnixStream::connect(path) {
-            Ok(stream) => return Ok(stream),
-            Err(err) => {
-                last = err.to_string();
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-    }
-    Err(format!("{}: {last}", path.display()))
 }
 
 fn qemu_failure(ctrl: &Ctrl, log: &Mutex<String>, err: String) -> String {

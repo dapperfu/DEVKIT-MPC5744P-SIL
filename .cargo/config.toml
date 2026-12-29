@@ -1,0 +1,9 @@
+# Link the C runtime in on Windows, so that the program runs without the Visual
+# C++ redistributable. C:\e200-toolchain\bin has its own, possibly older,
+# vcruntime140.dll, which it would load otherwise.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# The same for the HDF5 library; its build script reads this for MSVC only.
+[env]
+CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"

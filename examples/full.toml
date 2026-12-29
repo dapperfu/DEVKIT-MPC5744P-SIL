@@ -3,7 +3,7 @@
 
 [sim]
 elf = "../Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf"  # or a list: one board per ELF
-can = "auto"          # "auto" (can0, else vcan0), "off", or an interface such as "vcan0"
+can = "auto"          # "auto" (can0, else vcan0), "off", or an interface such as "vcan0" (on Windows: of vcan-rs)
 # gdb = 1234          # QEMU gdbstub port; further boards get the next ports
 start = true          # start QEMU when the window opens
 speed = 1.0           # multiple of real time: 2.0 = twice as fast
