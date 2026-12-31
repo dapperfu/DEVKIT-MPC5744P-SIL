@@ -1,0 +1,78 @@
+# Builds the web simulator (docs/sil/index.html, not in Git) and publishes docs/
+# as the Pages site. Only the default branch publishes; other
+# branches build the page, which is then an artifact of the run.
+#
+# The site needs Settings > Pages > Source: GitHub Actions.
+name: pages
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'docs/**'
+      - 'src/chip.rs'
+      - 'assets/**'
+      - 'Makefile'
+      - 'ci/get-deps.sh'
+      - '.github/workflows/pages.yml'
+  # e200-rs changes without a push here.
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Update Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+      - name: Get e200-rs
+        shell: bash # with pipefail
+        run: ci/get-deps.sh | tee -a "$GITHUB_STEP_SUMMARY"
+      # Its own version is in Cargo.lock too, and moves with it. Every other crate
+      # stays as locked, and so does the commit of xcp-tools-rs.
+      - name: Take over the version of e200-rs
+        run: cargo metadata --manifest-path docs/wasm/Cargo.toml --format-version 1 > /dev/null
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: docs/wasm
+      - name: Install wasm-bindgen
+        run: |
+          version=$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' docs/wasm/Cargo.toml)
+          wasm-bindgen --version 2>/dev/null | grep -Fx "wasm-bindgen $version" ||
+            cargo install wasm-bindgen-cli --version "$version" --locked --force
+      - name: Build the page
+        run: make web
+      - name: Collect the site
+        run: |
+          mkdir site
+          cp -r docs/index.html docs/img docs/sil site/
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    if: github.ref_name == github.event.repository.default_branch
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    concurrency: pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5

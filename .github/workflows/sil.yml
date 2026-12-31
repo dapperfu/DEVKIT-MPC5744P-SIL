@@ -6,8 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       e200_rs_ref:
-        description: Branch or tag of e200-rs (default main)
-        default: main
+        description: Branch or tag of e200-rs (default as in ci/get-deps.sh)
 
 jobs:
   test:
@@ -24,13 +23,23 @@ jobs:
             libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libgtk-3-dev
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       # The simulator is a path dependency on the folder beside this one.
       - name: Get e200-rs
         env:
-          E200_RS_REF: ${{ inputs.e200_rs_ref || 'main' }}
-        run: git clone --depth 1 --branch "$E200_RS_REF" https://github.com/dapperfu/e200-rs ../e200-rs
+          E200_RS_REF: ${{ inputs.e200_rs_ref }}
+        run: ci/get-deps.sh
       - name: Build
         run: cargo build --release --locked
       - name: SIL tests
         run: cargo test --release --locked
+      # Its own version is in Cargo.lock too, and moves with it. Every other crate
+      # stays as locked, and so does the commit of xcp-tools-rs.
+      - name: Take over the version of e200-rs
+        run: cargo metadata --manifest-path docs/wasm/Cargo.toml --format-version 1 > /dev/null
+      - name: Web simulator tests
+        run: cd docs/wasm && cargo test --locked
+      - name: Web simulator builds
+        run: cd docs/wasm && cargo check --locked --target wasm32-unknown-unknown

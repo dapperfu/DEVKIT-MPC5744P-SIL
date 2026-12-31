@@ -1,23 +1,41 @@
 [package]
 name = "devkit-mpc5744p-sil-web"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "DEVKIT-MPC5744P board view in the browser, driven by `devkit-mpc5744p-sil --serve`."
+description = "DEVKIT-MPC5744P simulator that runs entirely in a web page, on e200-rs."
 publish = false
 
 # Built on its own, not as part of the native crate.
 [workspace]
 
 [dependencies]
-eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "web_screen_reader"] }
-egui = "0.33"
-ewebsock = "0.8"
+e200-debug = { path = "../../../e200-rs/crates/e200-debug" }
+sim-board = { path = "../../../e200-rs/crates/sim-board" }
+sim-kernel = { path = "../../../e200-rs/crates/sim-kernel" }
+sim-mcu = { path = "../../../e200-rs/crates/sim-mcu" }
+sim-nets = { path = "../../../e200-rs/crates/sim-nets" }
+# The XCP client, at the commit in Cargo.lock. `cargo update xcp-client` takes the newest.
+xcp-a2l = { git = "https://github.com/dapperfu/xcp-tools-rs", branch = "web-client" }
+xcp-proto = { git = "https://github.com/dapperfu/xcp-tools-rs", branch = "web-client", default-features = false }
+xcp-client = { git = "https://github.com/dapperfu/xcp-tools-rs", branch = "web-client", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "web_screen_reader"] }
+egui = "0.38"
+egui_commonmark = { version = "0.27", default-features = false, features = ["pulldown_cmark"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
-serde_json = "1"
+# The wasm-bindgen program must have the same version, see Makefile.
+wasm-bindgen = "=0.2.129"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Window", "Location", "Document", "HtmlCanvasElement"] }
-log = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Document", "HtmlCanvasElement", "HtmlInputElement", "File", "FileList", "Blob"] }
+js-sys = "0.3"
+web-time = "1"
 
 [profile.release]
-opt-level = "s"
+# The page simulates a processor: speed counts more than size.
+opt-level = 3
+codegen-units = 1
 lto = true
+
+[profile.dev]
+opt-level = 1

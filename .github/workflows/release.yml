@@ -1,0 +1,219 @@
+# Builds the Windows installer and the Ubuntu .deb.
+#
+# A tag vX.Y.Z, equal to the version in Cargo.toml, publishes both as a GitHub
+# release and deletes all but the last two releases. As every release has both
+# packages, two of each kind remain. A change of the packaging, or a manual run,
+# only builds and tests them; they are then artifacts of the run.
+name: release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    branches: ['**']
+    # Not applied to tags.
+    paths: ['.github/workflows/release.yml', 'packaging/**', 'ci/get-deps.sh']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  deb:
+    name: Build .deb
+    # The oldest supported Ubuntu: a program needs the C library it was built
+    # with, or a newer one. So one package serves 24.04 and 26.04.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the packaging scripts read the tags
+      - name: The tag is the version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has $version"; exit 1; }
+      - name: Update Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Get e200-rs
+        shell: bash # with pipefail
+        run: ci/get-deps.sh | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: |
+          make deb
+          mkdir dist
+          mv build/deb/*.deb "dist/devkit-mpc5744p-sil-$(git describe --tags --always)-ubuntu-24.04-26.04-amd64.deb"
+          dpkg-deb --field dist/*.deb
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  test-deb:
+    name: Install .deb on Ubuntu ${{ matrix.ubuntu }}
+    needs: deb
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ['24.04', '26.04']
+    # A bare system, so that a missing dependency shows.
+    container: ubuntu:${{ matrix.ubuntu }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package-deb
+      - name: Install
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ./*.deb
+          if ldd /usr/bin/devkit-mpc5744p-sil | grep 'not found'; then exit 1; fi
+      # Before anything else is installed: these are opened at run time.
+      - name: Libraries for the window
+        run: |
+          for lib in libX11.so.6 libX11-xcb.so.1 libXcursor.so.1 libXi.so.6 libxkbcommon.so.0 \
+              libxkbcommon-x11.so.0 libwayland-client.so.0 libwayland-egl.so.1 libGL.so.1 libEGL.so.1; do
+            ldconfig -p | grep -F "$lib " || { echo "::error::$lib is missing"; exit 1; }
+          done
+      - name: Run the demo in a window and take pictures
+        run: |
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri
+          cp -r /usr/share/devkit-mpc5744p-sil demo
+          LIBGL_ALWAYS_SOFTWARE=1 timeout 300 xvfb-run -a -s '-screen 0 1600x1000x24' \
+            devkit-mpc5744p-sil demo/examples/screenshot.toml
+          test -s demo/examples/out/t1s.png
+          test -s demo/examples/out/step2500.jpg
+      - name: Remove
+        run: |
+          apt-get remove -y devkit-mpc5744p-sil
+          test ! -e /usr/bin/devkit-mpc5744p-sil
+          test ! -e /usr/share/devkit-mpc5744p-sil
+
+  windows:
+    name: Build Windows installer
+    # There is no runner with Windows 10 or 11. This server is of the same family.
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Keep line endings
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # The tools of `make win`, see "Windows" in README.md.
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          path-type: inherit # cargo and git of the runner
+          install: >-
+            make
+            mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-nsis
+      - name: Update Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+      - name: Get e200-rs
+        run: sh ci/get-deps.sh
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: |
+          make win
+          mkdir dist
+          mv build/win/*-setup.exe "dist/devkit-mpc5744p-sil-$(git describe --tags --always)-windows-10-11-x64-setup.exe"
+      - name: Install, run and uninstall
+        shell: pwsh
+        run: |
+          $dir = 'C:\sil-test'
+          $share = "$dir\share\devkit-mpc5744p-sil"
+          $setup = (Get-Item dist\*-setup.exe).FullName
+          $p = Start-Process $setup -ArgumentList '/S', "/D=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "The installer ended with $($p.ExitCode)" }
+
+          # The demo without a window; the runner has no OpenGL for one.
+          $sil = Start-Process "$dir\bin\devkit-mpc5744p-sil.exe" -ArgumentList "$share\examples\serve.toml" -PassThru
+          $ws = [System.Net.WebSockets.ClientWebSocket]::new()
+          for ($i = 0; $ws.State -ne 'Open'; $i++) {
+            if ($sil.HasExited) { throw "The program ended with $($sil.ExitCode)" }
+            if ($i -ge 30) { throw 'The program does not answer' }
+            Start-Sleep 1
+            $ws = [System.Net.WebSockets.ClientWebSocket]::new()
+            try { $ws.ConnectAsync('ws://127.0.0.1:8765', [Threading.CancellationToken]::None).Wait() } catch { }
+          }
+          Start-Sleep 3
+          # Each message is one state of the board. The time must advance.
+          $buffer = [byte[]]::new(65536)
+          $time = 0
+          for ($i = 0; $i -lt 200 -and $time -eq 0; $i++) {
+            $r = $ws.ReceiveAsync([ArraySegment[byte]]::new($buffer), [Threading.CancellationToken]::None).Result
+            $state = [Text.Encoding]::UTF8.GetString($buffer, 0, $r.Count) | ConvertFrom-Json
+            $time = $state.t
+          }
+          $state
+          if ($time -eq 0) { throw 'The simulation does not run' }
+          Stop-Process $sil
+          $sil.WaitForExit()
+
+          Start-Process "$share\uninstall.exe" -ArgumentList '/S' -Wait
+          # The uninstaller goes on in a copy of itself.
+          for ($i = 0; (Test-Path $dir) -and $i -lt 30; $i++) { Start-Sleep 1 }
+          if (Test-Path $dir) { throw "The uninstaller left $dir" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-windows
+          path: dist/*.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    if: github.ref_type == 'tag'
+    needs: [test-deb, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency: release-publish
+    defaults:
+      run:
+        shell: bash # with pipefail
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      KEEP: 2
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - name: Publish the release
+        run: |
+          (cd dist && sha256sum -- * > ../SHA256SUMS)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* SHA256SUMS --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* SHA256SUMS --verify-tag \
+              --title "DEVKIT-MPC5744P SIL $GITHUB_REF_NAME" \
+              --notes-file packaging/release-notes.md --generate-notes
+          fi
+      - name: Delete all but the last releases
+        run: |
+          # Their tags stay: they are the history of the source.
+          gh release list --exclude-drafts --limit 1000 --json tagName,publishedAt \
+            --jq "sort_by(.publishedAt) | reverse | .[$KEEP:] | .[].tagName" |
+          while read -r tag; do
+            gh release delete "$tag" --yes
+          done

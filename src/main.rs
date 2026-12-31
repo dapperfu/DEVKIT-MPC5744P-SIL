@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 
 mod capture;
+mod chip;
 mod config;
 mod dbc;
 mod hostcan;
@@ -23,34 +24,13 @@ mod socketcand;
 #[cfg(windows)]
 mod win;
 mod xcp;
+use chip::{candump_display, Lights, D7_X, D7_Y, J1_LEDS};
 use config::{Config, Format};
 use link::Endpoint;
-use machine::{Lights, Local, Machine, Remote};
+use machine::{Local, Machine, Remote};
 use record::{CalEvent, Recording, Sample};
 
 const BOARD_JPEG: &[u8] = include_bytes!("../assets/devkit-mpc5744p.jpg");
-
-/// Center of D7 on the photograph, as a fraction of the image width and height.
-/// The RGB LED sits on the right half of the board, between the potentiometer
-/// and the user switches.
-const D7_X: f32 = 0.884;
-const D7_Y: f32 = 0.501;
-
-/// LEDs plugged into header J1 (Rev E), as in the Blink5 example: anode on
-/// J1-04..J1-12, cathode on J1-16 (PB6). Each entry is the pad's net, the
-/// pin, the pad's center on the photograph (fractions of width and height)
-/// and the LED colour. J1 is the 2x8 header at the top middle; the even pins
-/// run along its top row, J1-02 on the right and J1-16 on the left, 15.7 px
-/// apart on the 746 px photograph, so the LEDs sit one per pad, side by side.
-const J1_LEDS: [(&str, &str, f32, f32, [u8; 3]); 5] = [
-    ("PA4", "J1-04", 430.3 / 746.0, 41.0 / 405.0, [220, 30, 30]),
-    ("PA5", "J1-06", 414.6 / 746.0, 41.0 / 405.0, [255, 140, 0]),
-    ("PA6", "J1-08", 398.9 / 746.0, 41.0 / 405.0, [240, 210, 0]),
-    ("PA7", "J1-10", 383.2 / 746.0, 41.0 / 405.0, [30, 200, 50]),
-    ("PA8", "J1-12", 367.5 / 746.0, 41.0 / 405.0, [40, 90, 230]),
-];
-/// The common return of the J1 LEDs, J1-16.
-const J1_RETURN: &str = "PB6";
 
 /// Lines the CAN window keeps before it drops the oldest.
 const CAN_LINES: usize = 5000;
@@ -256,6 +236,16 @@ fn is_elf(p: &std::path::Path) -> bool {
     std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut m)).is_ok() && m == *b"\x7fELF"
 }
 
+/// The demo program: from the package, if this program was installed by one, else from the source tree.
+fn demo_elf() -> PathBuf {
+    const DEMO: &str = "Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf";
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("share/devkit-mpc5744p-sil").join(DEMO)))
+        .filter(|elf| elf.is_file())
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(DEMO))
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -280,8 +270,7 @@ fn main() -> eframe::Result {
         None => Config::default(),
     };
     if cfg.sim.elf.is_empty() {
-        cfg.sim.elf.push(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf"));
+        cfg.sim.elf.push(demo_elf());
     }
     let n = cfg.sim.elf.len();
     if n > 1 && cfg.serve.is_some() {
@@ -444,6 +433,8 @@ struct View {
     /// Text of the custom interface field in Settings.
     can_custom: String,
     texture: egui::TextureHandle,
+    /// D7 with every combination of its colours, by `chip::d7_index`.
+    d7: [egui::TextureHandle; 8],
     show_can: bool,
     /// The CAN view floats in its own window instead of sitting under the board.
     can_popped: bool,
@@ -1253,6 +1244,10 @@ impl View {
         let texture =
             cc.egui_ctx
                 .load_texture("devkit-mpc5744p", color, egui::TextureOptions::LINEAR);
+        let d7 = chip::d7_states().map(|on| {
+            let color = egui::ColorImage::from_rgba_unmultiplied([chip::D7_PIXELS; 2], &chip::d7_image(on));
+            cc.egui_ctx.load_texture("d7", color, egui::TextureOptions::LINEAR)
+        });
         let can = CanBind::parse(&cfg.sim.can);
         let mut plot = plot::Plot::new(cfg.plot.window.clamp(0.01, HIST as f64 / 1000.0));
         for s in &cfg.plot.signals {
@@ -1296,6 +1291,7 @@ impl View {
             },
             can_bind: can,
             texture,
+            d7,
             show_can: true,
             can_popped: true,
             rotation: 0,
@@ -1426,29 +1422,14 @@ impl eframe::App for View {
             mesh.add_triangle(0, 1, 2);
             mesh.add_triangle(0, 2, 3);
             ui.painter().add(egui::Shape::mesh(mesh));
-            let center = at(egui::vec2(D7_X, D7_Y));
-            let radius = (rect.width().min(rect.height()) * 0.012).max(6.0);
-            paint_channel(
-                ui,
-                center + egui::vec2(-radius * 0.7, 0.0),
-                radius,
-                board.red,
-                egui::Color32::from_rgb(220, 30, 30),
-            );
-            paint_channel(
-                ui,
-                center,
-                radius,
-                board.green,
-                egui::Color32::from_rgb(30, 200, 50),
-            );
-            paint_channel(
-                ui,
-                center + egui::vec2(radius * 0.7, 0.0),
-                radius,
-                board.blue,
-                egui::Color32::from_rgb(40, 80, 230),
-            );
+            let mut mesh = egui::Mesh::with_texture(self.d7[chip::d7_index([board.red, board.green, board.blue])].id());
+            for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                let (x, y) = (D7_X + (2.0 * u - 1.0) * chip::D7_HALF.0, D7_Y + (2.0 * v - 1.0) * chip::D7_HALF.1);
+                mesh.vertices.push(egui::epaint::Vertex { pos: at(egui::vec2(x, y)), uv: egui::pos2(u, v), color: egui::Color32::WHITE });
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            ui.painter().add(egui::Shape::mesh(mesh));
             // One LED per J1 pad, a little under half the pin pitch wide so
             // neighbours never overlap. Lit when its pad is high and PB6 low.
             let board_w = if rot % 2 == 1 { rect.height() } else { rect.width() };
@@ -1644,7 +1625,7 @@ fn simulate_inner(board: &Mutex<Board>, ctrl: &Ctrl, mut setup: Setup) -> Result
             let mut b = board.lock().expect("board lock");
             b.sync(t, lights);
             for f in &frames {
-                b.can_frame(&machine::candump_log(f), &mut snoop);
+                b.can_frame(&chip::candump_log(f), &mut snoop);
             }
             if let Some(n) = note {
                 eprintln!("{n}");
@@ -1762,50 +1743,6 @@ impl Board {
     }
 }
 
-/// Turns a `candump -l` log line, `(1697535023.000000) can0 123#1122`, into
-/// the line `candump -ta can0` prints, `(1697535023.000000)  can0  123   [2]  11 22`.
-fn candump_display(log: &str) -> Option<String> {
-    let mut parts = log.split_whitespace();
-    let stamp = parts.next()?;
-    let iface = parts.next()?;
-    let frame = parts.next()?;
-    let (id, rest) = frame.split_once('#')?;
-    let id = format!("{id:>3}");
-    let id = if id.len() > 3 { format!("{id:>8}") } else { id };
-    if let Some(fd) = rest.strip_prefix('#') {
-        let data = fd.get(1..).unwrap_or("");
-        let bytes = hex_bytes(data)?;
-        return Some(format!(
-            "{stamp}  {iface}  {id}  [{:02}]  {}",
-            bytes.len(),
-            bytes.join(" ")
-        ));
-    }
-    if let Some(dlc) = rest.strip_prefix('R') {
-        let dlc = dlc.chars().next().and_then(|c| c.to_digit(16)).unwrap_or(0);
-        return Some(format!("{stamp}  {iface}  {id}   [{dlc}]  remote request"));
-    }
-    let bytes = hex_bytes(rest)?;
-    Some(format!(
-        "{stamp}  {iface}  {id}   [{}]  {}",
-        bytes.len(),
-        bytes.join(" ")
-    ))
-}
-
-fn hex_bytes(data: &str) -> Option<Vec<String>> {
-    let data: String = data.chars().filter(|c| *c != '.').collect();
-    if data.len() % 2 != 0 || !data.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(
-        data.as_bytes()
-            .chunks(2)
-            .map(|c| String::from_utf8_lossy(c).to_uppercase())
-            .collect(),
-    )
-}
-
 fn set_status(board: &Mutex<Board>, status: impl Into<String>) {
     if let Ok(mut board) = board.lock() {
         board.status = status.into();
@@ -1860,25 +1797,5 @@ mod tests {
         assert_eq!((c.turn(5, true), c.turn(5, true)), (Turn::Go, Turn::Hold));
         c.shutdown();
         assert_eq!(c.turn(5, false), Turn::Quit);
-    }
-
-    #[test]
-    fn candump_lines() {
-        assert_eq!(
-            candump_display("(1697535023.000000) can0 123#1122334455667788").as_deref(),
-            Some("(1697535023.000000)  can0  123   [8]  11 22 33 44 55 66 77 88")
-        );
-        assert_eq!(
-            candump_display("(1.000000) can0 12345678#").as_deref(),
-            Some("(1.000000)  can0  12345678   [0]  ")
-        );
-        assert_eq!(
-            candump_display("(1.000000) can0 7FF#R").as_deref(),
-            Some("(1.000000)  can0  7FF   [0]  remote request")
-        );
-        assert_eq!(
-            candump_display("(1.000000) can0 100##1aabb").as_deref(),
-            Some("(1.000000)  can0  100  [02]  AA BB")
-        );
     }
 }

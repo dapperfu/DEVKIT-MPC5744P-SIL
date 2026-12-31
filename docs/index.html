@@ -30,27 +30,37 @@
 <body>
 <main>
   <h1>DEVKIT-MPC5744P SIL</h1>
-  <p class="lede">A desktop board view for the NXP DEVKIT-MPC5744P. Load the same <code>.elf</code> you would flash, run it on an
+  <p class="lede">A desktop board view for the NXP DEVKIT-MPC5744P. Load the same <code>.elf</code> you would flash, run it on a
   simulated e200z4 core of <a href="https://github.com/dapperfu/e200-rs">e200-rs</a>, and watch the RGB LED, poke the pot and buttons, and exchange CAN frames with
   your host — before the board ever leaves its box.</p>
+  <p><a href="https://github.com/dapperfu/DEVKIT-MPC5744P-SIL/releases/latest"><strong>Download for Windows or Ubuntu</strong></a> · <a href="sil/">Run it in the browser</a> · <a href="#install">How to install</a></p>
 
-<!-- Sister projects: keep in step across all three repositories. -->
+<!-- The two projects: keep in step with docs/ecosystem.md of e200-rs. -->
 <style>
-.sisters{max-width:1100px;margin:32px auto;padding:20px 24px;border:1px solid rgba(255,255,255,.12);border-radius:12px;background:rgba(255,255,255,.03);font:15px/1.55 system-ui,sans-serif;color:inherit}
-.sisters h2{margin:0 0 4px;font-size:1.25rem;border:0;padding:0}
-.sisters .sub{opacity:.75;margin:0 0 14px}
-.sisters .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
-.sisters .card2{padding:12px 14px;border:1px solid rgba(255,255,255,.1);border-radius:8px}
-.sisters .card2.here{border-color:#4fa3ff;background:rgba(79,163,255,.08)}
-.sisters .role{font-size:.75rem;text-transform:uppercase;letter-spacing:.08em;opacity:.7}
-.sisters .card2 a{font-weight:600}
-.sisters .flow{margin:14px 0 0;opacity:.85;font-family:ui-monospace,monospace;font-size:.85rem}
+.projects{margin:32px 0;padding:20px 24px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.projects h2{margin:0 0 4px;font-size:1.25rem;border:0;padding:0}
+.projects .sub{color:var(--muted);margin:0 0 14px}
+.projects .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.projects .card{padding:12px 14px;border:1px solid var(--line);border-radius:8px}
+.projects .card.here{border-color:var(--accent)}
+.projects .card p{margin:6px 0}
+.projects .role{font-size:.85rem;color:var(--muted)}
 </style>
-<section class="sisters" id="sister-projects">
-<h2>Part of the MPC5744P simulation stack</h2>
-<p class="sub">Three repositories run one unmodified firmware ELF on a desktop. This page covers <strong>DEVKIT-MPC5744P-SIL</strong>. The other two are linked below.</p>
-<div class="grid"><div class="card2"><div class="role">The simulator (the driver)</div><a href="https://github.com/dapperfu/e200-rs">e200-rs</a><p style="margin:6px 0">A simulator of the MPC5744P and its DEVKIT board in Rust, built into this program. It joins its CAN bus to Linux SocketCAN.</p><small><a href="https://github.com/dapperfu/e200-rs">github</a></small></div><div class="card2"><div class="role">The SIL harness</div><a href="https://dapperfu.github.io/qemu-eabivle-sil/">qemu-eabivle-sil</a><p style="margin:6px 0">An abstract HIL in software: it tests CAN, ADC, GPIO, PIT, PWM, UART/LIN and more through the board's pins, and benchmarks the emulator by running all of the Examples.</p><small><a href="https://github.com/dapperfu/qemu-eabivle-sil">source</a> · <a href="https://dapperfu.github.io/qemu-eabivle-sil/">docs</a></small></div><div class="card2 here"><div class="role">The board GUI · you are here</div><a href="https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/">DEVKIT-MPC5744P-SIL</a><p style="margin:6px 0">A Rust desktop view of the DEVKIT with a pot slider, two user buttons and three LEDs, plus FlexCAN bridged to SocketCAN with a candump-style frame list.</p><small><a href="https://github.com/dapperfu/DEVKIT-MPC5744P-SIL">source</a> · <a href="https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/">docs</a></small></div></div>
-<p class="flow">firmware.elf → e200-rs (chip + board) in DEVKIT-MPC5744P-SIL (GUI) · CAN0 ⇄ SocketCAN (can0 / vcan0)</p>
+<section class="projects" id="projects">
+<h2>Two projects, one ELF file</h2>
+<p class="sub">Both run the firmware that you would flash, without the board.</p>
+<div class="grid">
+<div class="card"><div class="role">Simulator and test harness</div>
+<a href="https://github.com/dapperfu/e200-rs"><strong>e200-rs</strong></a>
+<p>Simulates the chip and the board. Its built-in harness presses buttons, sends CAN frames, injects faults and checks
+the answers. Works alone, on the command line, in CI and from Python.</p>
+<small><a href="https://github.com/dapperfu/e200-rs">source</a> · <a href="https://github.com/dapperfu/e200-rs/tree/main/docs">docs</a></small></div>
+<div class="card here"><div class="role">Board window (this page)</div>
+<a href="https://github.com/dapperfu/DEVKIT-MPC5744P-SIL"><strong>DEVKIT-MPC5744P-SIL</strong></a>
+<p>Puts the board on your screen, with e200-rs inside. You watch the LEDs, turn the potentiometer, press the buttons and
+exchange CAN frames by hand.</p>
+<small><a href="https://github.com/dapperfu/DEVKIT-MPC5744P-SIL">source</a> · <a href="sil/">try it in the browser</a> · <a href="#how-it-works">how it works</a></small></div>
+</div>
 </section>
 
   <figure>
@@ -100,13 +110,13 @@ sudo ip link set up vcan0</code></pre></li>
 <pre><code>devkit-mpc5744p-sil examples/full.toml</code></pre>
     Or start it bare and use <em>File → Load ELF…</em>. After a rebuild, <em>File → Reload</em> restarts with the new image.</li>
     <li><strong>Check the behaviour.</strong> Each 1 ms quantum is held until wall-clock time catches up with virtual time,
-    so blink rates look exactly as they will on hardware. <em>Stop</em> freezes the core; <em>Step</em> advances one quantum;
+    so you see blink rates in real time. <em>Stop</em> freezes the core; <em>Step</em> advances one quantum;
     the toolbar shows virtual time.</li>
     <li><strong>Drive the inputs.</strong> Drag RV1, hold SW1/SW2, and confirm your firmware reacts.</li>
     <li><strong>Talk CAN from the host.</strong> Frames the target sends appear in <code>candump</code>; frames you send appear in the view and reach the target:
 <pre><code>candump vcan0
 cansend vcan0 123#0102030405060708</code></pre></li>
-    <li><strong>Flash with confidence</strong> once it behaves.</li>
+    <li><strong>Flash it</strong> once it behaves, and repeat the important checks on the board.</li>
   </ol>
 
   <figure>
@@ -114,22 +124,52 @@ cansend vcan0 123#0102030405060708</code></pre></li>
     <figcaption>Frames sent with <code>cansend vcan0</code> listed in the CAN traffic panel. Choose the interface under <em>Settings</em>; dock or pop out the panel under <em>View</em>.</figcaption>
   </figure>
 
-  <h2>Install</h2>
+  <h2 id="install">Install</h2>
+  <table>
+    <tr><th>System</th><th>File of the <a href="https://github.com/dapperfu/DEVKIT-MPC5744P-SIL/releases/latest">latest release</a></th></tr>
+    <tr><td>Windows 10 and 11, x86-64</td><td><code>…-setup.exe</code>. It is not signed, so Windows shows a warning before it starts</td></tr>
+    <tr><td>Ubuntu 24.04 and 26.04, x86-64</td><td><code>….deb</code>: <code>sudo apt install ./&lt;file&gt;</code></td></tr>
+  </table>
+  <p>The last two are under <a href="https://github.com/dapperfu/DEVKIT-MPC5744P-SIL/releases">all releases</a>.</p>
+  <h3>From source</h3>
   <p>Requires Rust and a checkout of <a href="https://github.com/dapperfu/e200-rs">e200-rs</a> beside this repository. The simulator is built into the program.</p>
 <pre><code>make install          # builds and installs to ~/.local/bin
 devkit-mpc5744p-sil [CONFIG.toml]</code></pre>
   <p><code>[sim] can = "auto"</code> (the default) binds <code>can0</code> if present, else <code>vcan0</code>; <code>off</code> runs without a bus.</p>
 
-  <h2>Run it from the web</h2>
-  <p>The board view also runs in the browser. The simulation still runs on a host, under the bridge:</p>
-  <pre><code>devkit-mpc5744p-sil examples/serve.toml</code></pre>
-  <p>Then open <a href="sil/">the web SIL</a>. It connects to <code>ws://localhost:8765</code>;
-  add <code>?bridge=ws://HOST:PORT</code> to use another host.</p>
+  <h2>Run it in the browser</h2>
+  <p><a href="sil/">Open the web simulator</a>. It is the whole simulator in one HTML file: the chip, the board, six
+  programs and a CAN bus of its own, <code>vcan0</code>, on which you can send frames and see them decoded by a DBC file.
+  The <strong>XCP</strong> tab reads and writes calibrations and plots measurements of the running program. Nothing to install, no server
+  and no network connection; save the file and it also works from disk. Load your own ELF, DBC
+  and A2L with <strong>Load file…</strong> or drop them on the page. They stay in your browser.</p>
 
-  <h2>How it works</h2>
-  <p>e200-rs simulates the chip and the board inside the program, with repeatable instruction timing. The view advances it
-  1 ms at a time once wall time has caught up, then reads the LED pins and the CAN frames, and sets the pot and the buttons.
-  On Linux the simulated CAN bus is joined to SocketCAN, so any socketcan tool — including an XCP master — can join it.</p>
+  <h2 id="how-it-works">How it works</h2>
+  <p><strong>e200-rs runs the firmware.</strong> It executes the instructions of the ELF file. Register accesses reach models of
+  the peripherals, their signals go through the pads that the firmware configured, and nets connect the pads to the LEDs, buttons,
+  potentiometer and connectors of the board. Everything shares one virtual time.</p>
+  <p><strong>Its harness stands in for the bench.</strong> The equipment around the board is part of the simulator: switches, voltages,
+  CAN frames, faults such as a cut wire, and a recorder for the pins. They act at exact virtual times, and the firmware needs no
+  special build. A test is a <a href="https://github.com/dapperfu/e200-rs/blob/main/docs/scenarios.md">YAML file</a> with actions and
+  expected results, or a program that controls the run over a <a href="https://github.com/dapperfu/e200-rs/blob/main/docs/protocol.md">socket</a>:</p>
+<pre><code>stimuli:
+  - {id: button, at: 200ms, press: {part: dut.SW1, for: 100ms}}
+assertions:
+  - id: blue-on
+    response: {after: {stimulus: button}, within: 21ms, signal: dut.LED_BLUE, edge: falling}</code></pre>
+  <p><strong>This program adds the window.</strong> It drives the same board parts as the harness, but by hand. It advances e200-rs
+  1 ms at a time once wall time has caught up, then reads the LED pins and the CAN frames, and sets the potentiometer and the
+  buttons. On Linux the simulated CAN bus is joined to SocketCAN, so any SocketCAN tool, including an XCP master, can take part.
+  The web page runs the same board code, with a CAN bus of its own.</p>
+  <table>
+    <tr><th>To</th><th>Use</th></tr>
+    <tr><td>See what a program does, or show it to someone</td><td>This program</td></tr>
+    <tr><td>Try inputs by hand, or use the CAN and XCP tools of your computer</td><td>This program</td></tr>
+    <tr><td>Check the same behaviour after every change, or in CI</td><td>A scenario in e200-rs</td></tr>
+    <tr><td>Inject a fault at an exact time</td><td>A scenario in e200-rs</td></tr>
+  </table>
+  <p>Times are repeatable, but they are not the times of the chip, and no result has been compared with hardware. A passed test does
+  not replace a test on the board.</p>
 </main>
 </body>
 </html>

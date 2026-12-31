@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=DEVKIT-MPC5744P SIL
+Comment=Run firmware on a simulated DEVKIT-MPC5744P board
+Exec=devkit-mpc5744p-sil
+Terminal=false
+Categories=Development;Electronics;

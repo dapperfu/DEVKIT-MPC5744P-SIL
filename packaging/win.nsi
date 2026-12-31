@@ -86,6 +86,9 @@ Section "Install"
   File "${ROOT}\README.md"
   SetOutPath "$INSTDIR\share\${PROGRAM}\examples"
   !insertmacro EachExample Pack "${ROOT}\examples"
+  ; The demo, where the program and the examples look for it.
+  SetOutPath "$INSTDIR\share\${PROGRAM}\Hello_World_FreeRTOS"
+  File "${ROOT}\docs\wasm\programs\Hello_World_FreeRTOS.elf"
   WriteUninstaller "$INSTDIR\share\${PROGRAM}\uninstall.exe"
   ${If} ${Errors}
     SetErrorLevel 2
@@ -111,9 +114,11 @@ Section "Uninstall"
   SetOutPath "$TEMP"
   Delete "$0\bin\${PROGRAM}.exe"
   !insertmacro EachExample Remove "$0\share\${PROGRAM}\examples"
+  Delete "$0\share\${PROGRAM}\Hello_World_FreeRTOS\Hello_World_FreeRTOS.elf"
   Delete "$0\share\${PROGRAM}\README.md"
   Delete "$0\share\${PROGRAM}\uninstall.exe"
   ; RMDir without /r removes a folder only when it is empty.
+  RMDir "$0\share\${PROGRAM}\Hello_World_FreeRTOS"
   RMDir "$0\share\${PROGRAM}\examples"
   RMDir "$0\share\${PROGRAM}"
   RMDir "$0\share"

@@ -1,0 +1,115 @@
+VERSION ""
+
+
+NS_ :
+	NS_DESC_
+	CM_
+	BA_DEF_
+	BA_
+	VAL_
+	CAT_DEF_
+	CAT_
+	FILTER
+	BA_DEF_DEF_
+	EV_DATA_
+	ENVVAR_DATA_
+	SGTYPE_
+	SGTYPE_VAL_
+	BA_DEF_SGTYPE_
+	BA_SGTYPE_
+	SIG_TYPE_REF_
+	VAL_TABLE_
+	SIG_GROUP_
+	SIG_VALTYPE_
+	SIGTYPE_VALTYPE_
+	BO_TX_BU_
+	BA_DEF_REL_
+	BA_REL_
+	BA_DEF_DEF_REL_
+	BU_SG_REL_
+	BU_EV_REL_
+	BU_BO_REL_
+	SG_MUL_VAL_
+
+BS_:
+
+BU_: DEVKIT Tester
+
+
+BO_ 336 FAULT_IO: 3 DEVKIT
+ SG_ Button1 : 0|1@1+ (1,0) [0|1] "" Tester
+ SG_ Button2 : 1|1@1+ (1,0) [0|1] "" Tester
+ SG_ LED_Red : 2|1@1+ (1,0) [0|1] "" Tester
+ SG_ LED_Green : 3|1@1+ (1,0) [0|1] "" Tester
+ SG_ LED_Blue : 4|1@1+ (1,0) [0|1] "" Tester
+ SG_ Potentiometer : 15|16@0+ (1,0) [0|4095] "counts" Tester
+
+BO_ 337 FAULT_STATUS: 7 DEVKIT
+ SG_ Fault_State : 0|2@1+ (1,0) [0|3] "" Tester
+ SG_ Inject_Open : 2|1@1+ (1,0) [0|1] "" Tester
+ SG_ DTC_Low_Test_Failed : 8|1@1+ (1,0) [0|1] "" Tester
+ SG_ DTC_Low_Pending : 9|1@1+ (1,0) [0|1] "" Tester
+ SG_ DTC_Low_Confirmed : 10|1@1+ (1,0) [0|1] "" Tester
+ SG_ DTC_Low_Active : 11|1@1+ (1,0) [0|1] "" Tester
+ SG_ DTC_High_Test_Failed : 12|1@1+ (1,0) [0|1] "" Tester
+ SG_ DTC_High_Pending : 13|1@1+ (1,0) [0|1] "" Tester
+ SG_ DTC_High_Confirmed : 14|1@1+ (1,0) [0|1] "" Tester
+ SG_ DTC_High_Active : 15|1@1+ (1,0) [0|1] "" Tester
+ SG_ Sensor_Raw : 23|16@0+ (1,0) [0|4095] "counts" Tester
+ SG_ Sensor_Value : 39|16@0+ (1,0) [0|65535] "counts" Tester
+ SG_ Fault_Count : 48|8@1+ (1,0) [0|255] "" Tester
+
+BO_ 2016 XCP_CMD: 8 Tester
+
+BO_ 2017 XCP_RES: 8 DEVKIT
+
+
+CM_ "Fault_Manager_MPC5744P example for the DEVKIT-MPC5744P: 500 kbit/s, FlexCAN_0 on the board's CAN connector.";
+CM_ BU_ DEVKIT "DEVKIT-MPC5744P board running Fault_Manager_MPC5744P";
+CM_ BU_ Tester "Any other node on the bus, or the XCP master; one must be there to acknowledge the frames";
+CM_ BO_ 336 "User buttons, RGB LED and potentiometer of the board, sent every 100 ms";
+CM_ BO_ 337 "State of the fault manager, sent every 100 ms";
+CM_ BO_ 2016 "XCP commands, master to board. Use the A2L file of the build, not this database, to read XCP";
+CM_ BO_ 2017 "XCP responses and DAQ packets, board to master";
+CM_ SG_ 336 Button1 "User button SW1 (PF12), debounced. A press clears the fault memory";
+CM_ SG_ 336 Button2 "User button SW2 (PF13), debounced. Each press switches the simulated open circuit on or off";
+CM_ SG_ 336 LED_Red "Red LED (PC11). Alone: limp home. With blue: healing. With green: ok, with a fault in the memory";
+CM_ SG_ 336 LED_Green "Green LED (PC12): ok, the sensor value is used";
+CM_ SG_ 336 LED_Blue "Blue LED (PC13). Alone: a fault is pending. With red: healing";
+CM_ SG_ 336 Potentiometer "Potentiometer (ADC1_AN6, PE12), 12 bit ADC result: the sensor";
+CM_ SG_ 337 Fault_State "State of the fault manager";
+CM_ SG_ 337 Inject_Open "Simulated open circuit of the sensor line: Sensor_Raw is 4095";
+CM_ SG_ 337 DTC_Low_Test_Failed "Sensor_Raw is below the range now (calibration value cal_limit_low, 200)";
+CM_ SG_ 337 DTC_Low_Pending "The timer of the low fault is running: the fault is neither confirmed nor forgotten";
+CM_ SG_ 337 DTC_Low_Confirmed "The low fault is in the fault memory, until SW1 clears it";
+CM_ SG_ 337 DTC_Low_Active "The low fault is a cause of the present limp home";
+CM_ SG_ 337 DTC_High_Test_Failed "Sensor_Raw is above the range now (calibration value cal_limit_high, 3900)";
+CM_ SG_ 337 DTC_High_Pending "The timer of the high fault is running: the fault is neither confirmed nor forgotten";
+CM_ SG_ 337 DTC_High_Confirmed "The high fault is in the fault memory, until SW1 clears it";
+CM_ SG_ 337 DTC_High_Active "The high fault is a cause of the present limp home";
+CM_ SG_ 337 Sensor_Raw "The sensor as it is read: Potentiometer, or 4095 with Inject_Open";
+CM_ SG_ 337 Sensor_Value "The value to work with: Sensor_Raw, the latest good value while a fault is pending, the substitute (calibration value cal_substitute, 1000) in limp home and healing";
+CM_ SG_ 337 Fault_Count "Limp homes since the fault memory was cleared. Stops at 255";
+
+BA_DEF_ BO_ "GenMsgCycleTime" INT 0 65535;
+BA_DEF_ BO_ "GenMsgSendType" ENUM "Cyclic","Event";
+BA_DEF_ "BusType" STRING ;
+BA_DEF_ "Baudrate" INT 0 1000000;
+BA_DEF_DEF_ "GenMsgCycleTime" 0;
+BA_DEF_DEF_ "GenMsgSendType" "Cyclic";
+BA_DEF_DEF_ "BusType" "CAN";
+BA_DEF_DEF_ "Baudrate" 500000;
+BA_ "BusType" "CAN";
+BA_ "Baudrate" 500000;
+BA_ "GenMsgCycleTime" BO_ 336 100;
+BA_ "GenMsgSendType" BO_ 336 0;
+BA_ "GenMsgCycleTime" BO_ 337 100;
+BA_ "GenMsgSendType" BO_ 337 0;
+
+VAL_ 336 Button1 0 "Released" 1 "Pressed" ;
+VAL_ 336 Button2 0 "Released" 1 "Pressed" ;
+VAL_ 336 LED_Red 0 "Off" 1 "On" ;
+VAL_ 336 LED_Green 0 "Off" 1 "On" ;
+VAL_ 336 LED_Blue 0 "Off" 1 "On" ;
+VAL_ 337 Fault_State 0 "Ok" 1 "Pending" 2 "Limp_Home" 3 "Healing" ;
+VAL_ 337 Inject_Open 0 "Off" 1 "On" ;

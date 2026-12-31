@@ -4,4 +4,5 @@
 /build/
 /Hello_World_FreeRTOS
 /docs/wasm/target/
-/docs/sil/.trunk-lock
+# Built and published by .github/workflows/pages.yml
+/docs/sil/

@@ -11,12 +11,52 @@ blue channels), and exchange FlexCAN frames with host SocketCAN, or with
 devkit-mpc5744p-sil examples/full.toml
 ```
 
+**[Download the latest release](https://github.com/dapperfu/DEVKIT-MPC5744P-SIL/releases/latest)** for Windows or Ubuntu,
+or [run it in the browser](https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/sil/).
+
+## Install
+
+| System | File of the [latest release](https://github.com/dapperfu/DEVKIT-MPC5744P-SIL/releases/latest) |
+|---|---|
+| Windows 10 and 11, x86-64 | `…-setup.exe`, see [Windows](#windows). It is not signed, so Windows shows a warning before it starts |
+| Ubuntu 24.04 and 26.04, x86-64 | `….deb`: `sudo apt install ./<file>` |
+
+Without an argument the program runs the Hello World demo. The examples are in
+`/usr/share/devkit-mpc5744p-sil` on Ubuntu; copy that folder to change them or to let them write files.
+[All releases](https://github.com/dapperfu/DEVKIT-MPC5744P-SIL/releases) has the last two.
+
+## The two projects
+
+| Project | Role |
+|---|---|
+| [e200-rs](https://github.com/dapperfu/e200-rs) | The simulator of chip and board, with a test harness built in. Works alone, on the command line, in CI and from Python |
+| **DEVKIT-MPC5744P-SIL** (this one) | The window on top of it, on the desktop and as [a web page](#the-simulator-in-one-web-page) |
+
+**e200-rs** executes the instructions of your ELF file. Register accesses reach models of the
+peripherals, their signals go through the pads that the firmware configured, and nets connect the pads
+to the LEDs, buttons, potentiometer and connectors of the board. Everything shares one virtual time.
+
+**Its harness** is the equipment around the board, inside the simulator. It presses buttons, sets
+voltages, sends CAN frames, injects faults and checks the answers, at exact virtual times and
+without a special build of the firmware. A test is a YAML file that `e200-sim test` runs, or a program
+that controls `e200-sim serve`.
+
+**This program** puts a photograph of the board on that. It drives the same board parts as the harness,
+but by hand, and adds host CAN, plots, recordings, screenshots and videos. It contains no chip model
+of its own and does not run the YAML tests.
+
+Find out here what your firmware does, then write it down as a scenario in e200-rs, so that it is checked
+after every change. The ELF file is the same for both. More in
+[ecosystem.md](https://github.com/dapperfu/e200-rs/blob/main/docs/ecosystem.md) of e200-rs.
+
 ## Build
 
 ```bash
 git clone https://github.com/dapperfu/e200-rs ../e200-rs
 make install
 ```
+
+`make deb` packs the program for Ubuntu, in `build/deb`.
 
 The build takes e200-rs from the folder beside this one. Its submodules are not needed.
 Nothing else has to be installed to run the program: QEMU is no longer used.
@@ -36,7 +76,7 @@ argument (with none, the Hello World demo runs). [examples/](examples) has
 | `[plot]` | `show`, `window` (s), `signals = [{ name = "RV1", axis = "L1" }, ...]` |
 | `[image]` / `[[image]]` | `file` (.png/.jpg), `time` (s) or `step` (1 ms quanta) |
 | `[video]` / `[[video]]` | `file` (.webm VP9 / .mp4 H.264), `start`, `stop` (s), `fps`, `scaled` |
-| `[serve]` | `addr`: no window, WebSocket bridge for the browser view |
+| `[serve]` | `addr`: no window, WebSocket bridge for other programs |
 
 Captures land exactly on time: the harness holds at the step an image or
 video frame is due until the window has captured it. A `scaled` video takes
@@ -122,23 +162,55 @@ MDF4 holds the signals in data group 1 and one data group per calibration.
 To plot a recording, use `examples/read_h5.py` or `examples/read_h5.m` (MATLAB `h5read` works directly).
 The HDF5 library is built statically by `hdf5-metno` (needs CMake and a C compiler).
 
-## Running from the web
+## The simulator in one web page
 
-The board view also builds to WebAssembly ([docs/wasm](docs/wasm)) and is published at `docs/sil/`.
-The simulation runs on a host under the bridge, and the page talks to it over WebSocket:
+[sil/ on the Pages site](https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/sil/) is the whole simulator in one HTML file: the chip and
+board (e200-rs, compiled to WebAssembly), six programs, and a CAN bus. Save it to open it from disk.
+The [pages workflow](.github/workflows/pages.yml) builds and publishes it, so it is not in Git. It needs no server and no installation, and it makes no network connection.
+
+- **Programs**: `Hello_World_FreeRTOS`, `Blink5`, `Buttons_Pot_CAN`, `Turn_Signal`, `Fault_Manager`
+  and `HeartBeatCAN` are included. **About Demo** says what each one does and what to try (text in
+  [docs/wasm/about.md](docs/wasm/about.md)). **Load file…**, or dropping a file on the page, runs
+  your own; the file stays in the browser.
+- **Controls**: Run/Stop/Step/Reset, Speed, RV1, SW1 and SW2. D7 and the LEDs on J1 are shown.
+  **Rotate** turns the board 90° clockwise.
+  The SW1 and SW2 toggles stay on; the buttons on the photograph are on only while you press them.
+- **vcan0**: a CAN bus that exists only in the page, not a SocketCAN interface. It lists the frames
+  of the board, and the page sends its own, once or repeatedly, in the notation of `cansend`
+  (`7E0#FF00`; 8 digits for an extended ID; `123#R4` for a remote frame). CAN FD frames can be
+  received but not sent.
+- **DBC**: the frames are decoded into named signals, with units and value names, in **Frames** and
+  **Signals**. The programs that send frames bring their `.dbc`; **Load file…** takes yours, together
+  with the ELF or later.
+- **XCP** (tab **XCP**, or **Both** for board and XCP side by side): the client
+  [xcp-client](https://github.com/dapperfu/xcp-tools-rs) in the page, connected to the board over
+  `vcan0`. It reads and writes calibrations and plots measurements. The variables come from the debug
+  information in the ELF; an `.a2l` loaded after it replaces them. All included programs but
+  `Hello_World_FreeRTOS` and `HeartBeatCAN` have an XCP server. Calibrations last until Reset.
+
+The page has no GDB server and no recording. Programs run slower than in the desktop program, and
+the simulation pauses while the tab is in the background. The browser needs WebAssembly, WebGL and
+`DecompressionStream`.
+
+To build it yourself, as `docs/sil/index.html` (source in [docs/wasm](docs/wasm); the board code is shared, in `src/chip.rs`):
 
 ```bash
-devkit-mpc5744p-sil examples/serve.toml
-```
-
-Then open `sil/` on the Pages site (or `docs/sil/index.html` served locally). It connects to
-`ws://localhost:8765`; add `?bridge=ws://HOST:PORT` to point it at another host. The page has
-Run/Stop/Step, the SW1/SW2 toggles, RV1 and the CAN log. To rebuild it:
-
-```bash
-rustup target add wasm32-unknown-unknown && cargo install trunk
+rustup target add wasm32-unknown-unknown && cargo install wasm-bindgen-cli --version 0.2.129 --locked
 make web
 ```
+
+`[serve]` (`examples/serve.toml`) still runs the desktop simulator without a window and offers it
+over WebSocket as JSON, for your own clients. The page does not use it.
+
+## Releases
+
+1. Set the version in `Cargo.toml` and run `cargo check`, which updates `Cargo.lock`. Commit both.
+2. `git tag v0.1.0 && git push origin v0.1.0`, with that version.
+
+The [release workflow](.github/workflows/release.yml) builds the installer and the `.deb`, installs and runs both,
+publishes them and deletes all but the last two releases. The tags stay. The branch of e200-rs that
+the workflows build with is in [ci/get-deps.sh](ci/get-deps.sh). The commit of xcp-tools-rs is in `docs/wasm/Cargo.lock`;
+`cargo update xcp-client` in `docs/wasm` takes the newest.
 
 ## Screenshots
 
@@ -155,11 +227,7 @@ Frames sent with `cansend vcan0` show up in the CAN traffic panel:
 
 ![Board view with CAN traffic panel](docs/img/board-can.png)
 
-## Sister projects
+## Earlier projects
 
-| Repository | Role | Docs |
-|---|---|---|
-| [e200-rs](https://github.com/dapperfu/e200-rs) | The simulator in this program: MPC5744P and MPC5748G with their DEVKIT boards | [docs](https://github.com/dapperfu/e200-rs/tree/main/docs) |
-| [qemu-powerpc-e200-eabi](https://github.com/dapperfu/qemu-powerpc-e200-eabi) | A QEMU fork with the same board, which this program used before | [site](https://dapperfu.github.io/qemu-powerpc-e200-eabi/) |
-| [qemu-eabivle-sil](https://github.com/dapperfu/qemu-eabivle-sil) | Abstract HIL in software: CAN, ADC, GPIO, PIT, PWM, UART/LIN; benchmarks the stack by running all of the Examples | [site](https://dapperfu.github.io/qemu-eabivle-sil/) |
-| **DEVKIT-MPC5744P-SIL** (this repo) | This GUI | [site](https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/) |
+This program used QEMU before e200-rs. The fork is [qemu-powerpc-e200-eabi](https://github.com/dapperfu/qemu-powerpc-e200-eabi),
+and [qemu-eabivle-sil](https://github.com/dapperfu/qemu-eabivle-sil) is the test harness for it. Neither is needed here.

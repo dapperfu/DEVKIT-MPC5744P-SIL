@@ -1,0 +1,99 @@
+VERSION ""
+
+
+NS_ :
+	NS_DESC_
+	CM_
+	BA_DEF_
+	BA_
+	VAL_
+	CAT_DEF_
+	CAT_
+	FILTER
+	BA_DEF_DEF_
+	EV_DATA_
+	ENVVAR_DATA_
+	SGTYPE_
+	SGTYPE_VAL_
+	BA_DEF_SGTYPE_
+	BA_SGTYPE_
+	SIG_TYPE_REF_
+	VAL_TABLE_
+	SIG_GROUP_
+	SIG_VALTYPE_
+	SIGTYPE_VALTYPE_
+	BO_TX_BU_
+	BA_DEF_REL_
+	BA_REL_
+	BA_DEF_DEF_REL_
+	BU_SG_REL_
+	BU_EV_REL_
+	BU_BO_REL_
+	SG_MUL_VAL_
+
+BS_:
+
+BU_: DEVKIT Tester
+
+
+BO_ 320 TURN_IO: 3 DEVKIT
+ SG_ Button1 : 0|1@1+ (1,0) [0|1] "" Tester
+ SG_ Button2 : 1|1@1+ (1,0) [0|1] "" Tester
+ SG_ LED_Red : 2|1@1+ (1,0) [0|1] "" Tester
+ SG_ LED_Green : 3|1@1+ (1,0) [0|1] "" Tester
+ SG_ LED_Blue : 4|1@1+ (1,0) [0|1] "" Tester
+ SG_ Potentiometer : 15|16@0+ (1,0) [0|4095] "counts" Tester
+
+BO_ 321 TURN_STATUS: 5 DEVKIT
+ SG_ Turn_Mode : 0|2@1+ (1,0) [0|3] "" Tester
+ SG_ Lane_Change : 2|1@1+ (1,0) [0|1] "" Tester
+ SG_ Flashes_Left : 8|8@1+ (1,0) [0|255] "flashes" Tester
+ SG_ Flash_Period : 23|16@0+ (1,0) [100|65535] "ms" Tester
+ SG_ Flash_Count : 32|8@1+ (1,0) [0|255] "flashes" Tester
+
+BO_ 2016 XCP_CMD: 8 Tester
+
+BO_ 2017 XCP_RES: 8 DEVKIT
+
+
+CM_ "Turn_Signal_MPC5744P example for the DEVKIT-MPC5744P: 500 kbit/s, FlexCAN_0 on the board's CAN connector.";
+CM_ BU_ DEVKIT "DEVKIT-MPC5744P board running Turn_Signal_MPC5744P";
+CM_ BU_ Tester "Any other node on the bus, or the XCP master; one must be there to acknowledge the frames";
+CM_ BO_ 320 "User buttons, RGB LED and potentiometer of the board, sent every 100 ms";
+CM_ BO_ 321 "State of the turn signal, sent every 100 ms";
+CM_ BO_ 2016 "XCP commands, master to board. Use the A2L file of the build, not this database, to read XCP";
+CM_ BO_ 2017 "XCP responses and DAQ packets, board to master";
+CM_ SG_ 320 Button1 "User button SW1 (PF12), debounced: the stalk to the left";
+CM_ SG_ 320 Button2 "User button SW2 (PF13), debounced: the stalk to the right";
+CM_ SG_ 320 LED_Red "Red LED (PC11): the left lamp";
+CM_ SG_ 320 LED_Green "Green LED (PC12): ready, on while no signal is on";
+CM_ SG_ 320 LED_Blue "Blue LED (PC13): the right lamp";
+CM_ SG_ 320 Potentiometer "Potentiometer (ADC1_AN6, PE12), 12 bit ADC result. Sets the flash rate";
+CM_ SG_ 321 Turn_Mode "The signal that is on";
+CM_ SG_ 321 Lane_Change "The signal was started by a tap and stops by itself after Flashes_Left more flashes";
+CM_ SG_ 321 Flashes_Left "Flashes a lane change still makes. 0 without a lane change";
+CM_ SG_ 321 Flash_Period "Time of one flash, lamp on and off: 1000 ms with Potentiometer 0 to 500 ms with Potentiometer 4095 (calibration values cal_period_slow_ms, cal_period_fast_ms)";
+CM_ SG_ 321 Flash_Count "Flashes completed since reset. After 255 comes 0";
+
+BA_DEF_ BO_ "GenMsgCycleTime" INT 0 65535;
+BA_DEF_ BO_ "GenMsgSendType" ENUM "Cyclic","Event";
+BA_DEF_ "BusType" STRING ;
+BA_DEF_ "Baudrate" INT 0 1000000;
+BA_DEF_DEF_ "GenMsgCycleTime" 0;
+BA_DEF_DEF_ "GenMsgSendType" "Cyclic";
+BA_DEF_DEF_ "BusType" "CAN";
+BA_DEF_DEF_ "Baudrate" 500000;
+BA_ "BusType" "CAN";
+BA_ "Baudrate" 500000;
+BA_ "GenMsgCycleTime" BO_ 320 100;
+BA_ "GenMsgSendType" BO_ 320 0;
+BA_ "GenMsgCycleTime" BO_ 321 100;
+BA_ "GenMsgSendType" BO_ 321 0;
+
+VAL_ 320 Button1 0 "Released" 1 "Pressed" ;
+VAL_ 320 Button2 0 "Released" 1 "Pressed" ;
+VAL_ 320 LED_Red 0 "Off" 1 "On" ;
+VAL_ 320 LED_Green 0 "Off" 1 "On" ;
+VAL_ 320 LED_Blue 0 "Off" 1 "On" ;
+VAL_ 321 Turn_Mode 0 "Off" 1 "Left" 2 "Right" 3 "Hazard" ;
+VAL_ 321 Lane_Change 0 "No" 1 "Yes" ;

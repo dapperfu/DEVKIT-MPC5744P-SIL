@@ -8,12 +8,13 @@ export TMP := $(or $(TMP),$(shell cygpath -w /tmp))
 export TEMP := $(TMP)
 endif
 BINDIR := $(PREFIX)/bin
-# cargo install puts trunk in ~/.cargo/bin, which is not always on PATH.
-TRUNK ?= $(shell command -v trunk 2>/dev/null || echo $(HOME)/.cargo/bin/trunk)
+# cargo install puts programs in ~/.cargo/bin, which is not always on PATH.
+WASM_BINDGEN ?= $(shell command -v wasm-bindgen 2>/dev/null || echo $(HOME)/.cargo/bin/wasm-bindgen)
+PYTHON ?= python3
 
 RELEASE := $(subst \,/,$(or $(CARGO_TARGET_DIR),target))/release
 
-.PHONY: all build win web install uninstall clean
+.PHONY: all build win deb web install uninstall clean
 
 all: build
 
@@ -27,10 +28,19 @@ win:
 	cargo build --release --locked
 	sh packaging/win.sh $(RELEASE)/$(BIN)
 
-# Browser board view into docs/sil/ (needs: rustup target add wasm32-unknown-unknown; cargo install trunk)
+# Ubuntu package, in build/deb
+deb:
+	cargo build --release --locked
+	sh packaging/deb.sh $(RELEASE)/$(BIN)
+
+# The simulator as one HTML file, docs/sil/index.html (needs: rustup target add
+# wasm32-unknown-unknown; cargo install wasm-bindgen-cli --version 0.2.129; Python 3)
 web:
-	@test -x "$(TRUNK)" || { echo "trunk not found: run 'cargo install trunk --locked' or set TRUNK=/path/to/trunk"; exit 1; }
-	cd docs/wasm && "$(TRUNK)" build --release
+	@test -x "$(WASM_BINDGEN)" || { echo "wasm-bindgen not found: run 'cargo install wasm-bindgen-cli --version 0.2.129 --locked' or set WASM_BINDGEN=/path/to/it"; exit 1; }
+	cd docs/wasm && cargo build --release --locked --target wasm32-unknown-unknown --target-dir target
+	"$(WASM_BINDGEN)" --target no-modules --no-typescript --out-name sil --out-dir docs/wasm/target/web \
+		docs/wasm/target/wasm32-unknown-unknown/release/devkit-mpc5744p-sil-web.wasm
+	$(PYTHON) docs/wasm/pack.py docs/wasm/index.html docs/wasm/target/web/sil.js docs/wasm/target/web/sil_bg.wasm docs/sil/index.html
 
 install: build
 	install -Dm755 $(BIN) $(BINDIR)/$(BIN)
@@ -41,4 +51,4 @@ uninstall:
 clean:
 	cargo clean
 	rm -f $(BIN)
-	rm -rf build/win
+	rm -rf build/win build/deb

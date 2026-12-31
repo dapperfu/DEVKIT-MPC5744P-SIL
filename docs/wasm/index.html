@@ -2,15 +2,42 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<!-- Nothing may be fetched: the page is complete, and the browser holds it to that. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DEVKIT-MPC5744P SIL — web</title>
-<link data-trunk rel="rust" data-wasm-opt="s">
+<title>DEVKIT-MPC5744P simulator</title>
+<link rel="icon" href="data:,">
 <style>
   html, body { margin:0; height:100%; background:#141619; overflow:hidden; }
   canvas#sil { width:100%; height:100%; display:block; }
+  #note { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; padding:2em;
+    color:#ddd; font:16px system-ui, sans-serif; text-align:center; white-space:pre-wrap; background:#141619; }
+  #note[hidden] { display:none; }
 </style>
 </head>
 <body>
 <canvas id="sil"></canvas>
+<div id="note" role="status">Starting the simulator…</div>
+<script id="wasm" type="text/plain">@WASM@</script>
+<script>@GLUE@</script>
+<script>
+(async () => {
+  const note = document.getElementById("note");
+  const failed = (e) => {
+    note.textContent = "The simulator has stopped. Reload the page to start again.\n\n" + (e && e.message || e);
+    note.hidden = false;
+  };
+  addEventListener("error", (e) => failed(e.error || e.message));
+  addEventListener("unhandledrejection", (e) => failed(e.reason));
+  try {
+    const packed = document.getElementById("wasm");
+    const bytes = Uint8Array.from(atob(packed.textContent), (c) => c.charCodeAt(0));
+    packed.remove();
+    const unzipped = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    await wasm_bindgen({ module_or_path: await new Response(unzipped).arrayBuffer() });
+    note.hidden = true;
+  } catch (e) { failed(e); }
+})();
+</script>
 </body>
 </html>

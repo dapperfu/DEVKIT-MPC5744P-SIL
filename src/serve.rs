@@ -1,10 +1,10 @@
-//! `--serve ADDR`: run the SIL headless and bridge it to browsers over WebSocket.
+//! `--serve ADDR`: run the SIL headless and bridge it to other programs over WebSocket.
 //!
-//! The simulation and its real-time pacing stay on this host, so the browser only sees board state and sends inputs.
+//! The simulation and its real-time pacing stay on this host, so a client only sees board state and sends inputs.
 //!
-//! Server → browser, about 30 times a second:
+//! Server → client, about 30 times a second:
 //!   {"red":b,"green":b,"blue":b,"t":ns,"status":s,"running":b,"sw":[b,b],"rv1":n,"can":[new lines]}
-//! Browser → server:
+//! Client → server:
 //!   {"cmd":"run"|"stop"|"step"}
 //!   {"drive":"part:SW1"|"part:SW2"|"part:RV1","value":n}
 

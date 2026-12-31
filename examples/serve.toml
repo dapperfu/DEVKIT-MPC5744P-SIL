@@ -1,4 +1,4 @@
-# No window: run as the WebSocket bridge for the browser board view (docs/sil/).
+# No window: run as a WebSocket bridge for other programs.
 #   devkit-mpc5744p-sil examples/serve.toml
 
 [sim]

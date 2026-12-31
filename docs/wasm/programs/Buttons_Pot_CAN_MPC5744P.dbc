@@ -1,0 +1,81 @@
+VERSION ""
+
+
+NS_ :
+	NS_DESC_
+	CM_
+	BA_DEF_
+	BA_
+	VAL_
+	CAT_DEF_
+	CAT_
+	FILTER
+	BA_DEF_DEF_
+	EV_DATA_
+	ENVVAR_DATA_
+	SGTYPE_
+	SGTYPE_VAL_
+	BA_DEF_SGTYPE_
+	BA_SGTYPE_
+	SIG_TYPE_REF_
+	VAL_TABLE_
+	SIG_GROUP_
+	SIG_VALTYPE_
+	SIGTYPE_VALTYPE_
+	BO_TX_BU_
+	BA_DEF_REL_
+	BA_REL_
+	BA_DEF_DEF_REL_
+	BU_SG_REL_
+	BU_EV_REL_
+	BU_BO_REL_
+	SG_MUL_VAL_
+
+BS_:
+
+BU_: DEVKIT Tester
+
+
+BO_ 288 DEVKIT_IO: 4 DEVKIT
+ SG_ Button1 : 0|1@1+ (1,0) [0|1] "" Tester
+ SG_ Button2 : 1|1@1+ (1,0) [0|1] "" Tester
+ SG_ LED_Blue : 2|1@1+ (1,0) [0|1] "" Tester
+ SG_ LED_Red : 3|1@1+ (1,0) [0|1] "" Tester
+ SG_ Potentiometer : 15|16@0+ (1,0) [0|4095] "counts" Tester
+ SG_ LED_Green_Duty : 31|8@0+ (1,0) [0|255] "" Tester
+
+BO_ 2016 XCP_CMD: 8 Tester
+
+BO_ 2017 XCP_RES: 8 DEVKIT
+
+
+CM_ "Buttons_Pot_CAN_MPC5744P example for the DEVKIT-MPC5744P: 500 kbit/s, FlexCAN_0 on the board's CAN connector.";
+CM_ BU_ DEVKIT "DEVKIT-MPC5744P board running Buttons_Pot_CAN_MPC5744P";
+CM_ BU_ Tester "Any other node on the bus, or the XCP master; one must be there to acknowledge the frames";
+CM_ BO_ 288 "User buttons, potentiometer and RGB LED of the board, sent every 10 ms";
+CM_ BO_ 2016 "XCP commands, master to board. Use the A2L file (make a2l), not this database, to read XCP";
+CM_ BO_ 2017 "XCP responses and DAQ packets, board to master";
+CM_ SG_ 288 Button1 "User button SW1 (PF12), debounced. Each press toggles the blue LED";
+CM_ SG_ 288 Button2 "User button SW2 (PF13), debounced. Each press toggles the red LED";
+CM_ SG_ 288 LED_Blue "Blue LED (PC13), toggled by Button1";
+CM_ SG_ 288 LED_Red "Red LED (PC11), toggled by Button2";
+CM_ SG_ 288 Potentiometer "Potentiometer (ADC1_AN6, PE12), 12 bit ADC result";
+CM_ SG_ 288 LED_Green_Duty "Duty cycle of the green LED (PC12): the top 8 bits of Potentiometer. 0 is off, 255 is fully on";
+
+BA_DEF_ BO_ "GenMsgCycleTime" INT 0 65535;
+BA_DEF_ BO_ "GenMsgSendType" ENUM "Cyclic","Event";
+BA_DEF_ "BusType" STRING ;
+BA_DEF_ "Baudrate" INT 0 1000000;
+BA_DEF_DEF_ "GenMsgCycleTime" 0;
+BA_DEF_DEF_ "GenMsgSendType" "Cyclic";
+BA_DEF_DEF_ "BusType" "CAN";
+BA_DEF_DEF_ "Baudrate" 500000;
+BA_ "BusType" "CAN";
+BA_ "Baudrate" 500000;
+BA_ "GenMsgCycleTime" BO_ 288 10;
+BA_ "GenMsgSendType" BO_ 288 0;
+
+VAL_ 288 Button1 0 "Released" 1 "Pressed" ;
+VAL_ 288 Button2 0 "Released" 1 "Pressed" ;
+VAL_ 288 LED_Blue 0 "Off" 1 "On" ;
+VAL_ 288 LED_Red 0 "Off" 1 "On" ;
