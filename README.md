@@ -1,7 +1,8 @@
 # DEVKIT-MPC5744P-SIL
 
 A Rust desktop view of the NXP DEVKIT-MPC5744P. Load the `.elf` you would
-flash, and it runs on the emulated e200z4 under QEMU. You can move the
+flash, and it runs on [e200-rs](https://github.com/dapperfu/e200-rs), a simulator of the
+chip and board that is built into the program. You can move the
 potentiometer slider, press SW1/SW2, watch the RGB LED D7 (red, green and
 blue channels), and exchange FlexCAN frames with host SocketCAN, or with
 [vcan-rs](#windows) on Windows, in a `candump`-style list.
@@ -10,6 +11,18 @@ blue channels), and exchange FlexCAN frames with host SocketCAN, or with
 devkit-mpc5744p-sil examples/full.toml
 ```
 
+## Build
+
+```bash
+git clone https://github.com/dapperfu/e200-rs ../e200-rs
+make install
+```
+
+The build takes e200-rs from the folder beside this one. Its submodules are not needed.
+Nothing else has to be installed to run the program: QEMU is no longer used.
+
+## Configuration
+
 There are no command-line options: everything goes in one TOML file, the only
 argument (with none, the Hello World demo runs). [examples/](examples) has
 `full.toml` (every key, with its default), `screenshot.toml`, `video.toml`,
@@ -17,7 +30,7 @@ argument (with none, the Hello World demo runs). [examples/](examples) has
 
 | Table | What it sets |
 |---|---|
-| `[sim]` | `elf` (one, or a list: one board per ELF), `can`, `gdb`, `start`, `speed`, `max`, `stop_at`, `exit`, `dbc` |
+| `[sim]` | `elf` (one, or a list: one board per ELF), `can`, `gdb`, `attach`, `start`, `speed`, `max`, `stop_at`, `exit`, `dbc` |
 | `[record]` | `file` (no extension), `formats = ["mf4", "h5"]`, `calibrations` |
 | `[calibration]` | `a2l` (default: the ELF's `.a2l`), XCP `cmd_id` / `res_id` (0x7E0 / 0x7E1) |
 | `[plot]` | `show`, `window` (s), `signals = [{ name = "RV1", axis = "L1" }, ...]` |
@@ -29,6 +42,19 @@ Captures land exactly on time: the harness holds at the step an image or
 video frame is due until the window has captured it. A `scaled` video takes
 frames on virtual time, so it plays at 1x whatever speed the run had; an
 unscaled one follows the wall clock. Videos need `ffmpeg` (`FFMPEG` overrides it).
+
+## Simulator
+
+- The program runs with the `instruction-timed` mode of e200-rs. Its times are repeatable, but
+  they are not the times of the chip.
+- An access to a part of the chip without a model ends the simulation, and the status line names it.
+- How fast it runs depends on the firmware. A program that idles in a simple loop runs many times
+  faster than real time, a busy one can be slower. The toolbar shows the measured speed.
+- `[sim] gdb` (or **GDB server** in the toolbar) opens a GDB server on 127.0.0.1. The target stops
+  when a debugger connects, and goes on when it detaches.
+- `[sim] attach` controls an `e200-sim serve` that already runs, such as one that a test started,
+  see [examples/attach.toml](examples/attach.toml). The server takes one client at a time, and CAN
+  and GDB are up to it.
 
 ## Windows
 
@@ -43,7 +69,7 @@ It needs Rust with the MSVC toolchain, and GNU make, CMake and NSIS from
 `pacman -S make mingw-w64-ucrt-x86_64-{cmake,binutils,nsis}`.
 
 The installer proposes `C:\e200-toolchain`: the program goes to `bin`, beside
-`qemu-system-e200.exe`, and the examples to `share\devkit-mpc5744p-sil`. No administrator
+the rest of the toolchain, and the examples to `share\devkit-mpc5744p-sil`. No administrator
 rights are needed. `setup.exe /S /D=C:\folder` asks nothing. `make install` only copies the
 program to `C:\e200-toolchain\bin` (`PREFIX` changes the folder).
 
@@ -52,24 +78,22 @@ vcan-rs, under the same names:
 
 1. Start **Virtual CAN Manager**, which starts the broker and the gateway, or run
    `vcanctl up` and keep `vcan-gateway` running. Both are needed.
-2. Use `can = "vcan0"`, or choose the interface in the toolbar while QEMU is stopped.
+2. Use `can = "vcan0"`, or choose the interface in the toolbar while the simulation is stopped.
 3. `vcanctl dump vcan0` shows the board's frames, and `vcanctl send vcan0 123#DEADBEEF`
    sends one to it.
 
 As on Linux, `can = "auto"` takes `can0` first. If that is a started adapter, the
 simulated board transmits on the real bus.
 
-QEMU must have `can-host-socketcand` (`qemu-system-e200 -object help` lists it). Without it,
-or without vcan-rs, the simulation still runs, and the toolbar says why CAN is not connected.
+Without vcan-rs the simulation still runs, and the toolbar says why CAN is not connected.
 Only classical data frames pass, no remote or CAN FD frames.
 
-SIL and QMP use TCP on 127.0.0.1 instead of Unix sockets. `[sim] attach` and `qmp` take
-`tcp:HOST:PORT` for that, on Linux too.
+`[sim] attach` takes only `tcp:HOST:PORT` on Windows, not a Unix socket.
 
 ## Toolbar
 
 Top row runs the simulation: Run/Stop/Step, **Speed** (a multiple of real
-time) with **max**, the measured speed-up, virtual time, Start/Stop QEMU.
+time) with **max**, the measured speed-up, virtual time, Power on/off.
 Bottom row gets data out and sets connections: Screenshot (PNG), Video
 (WebM, with **scaled**), Record/Save, GDB server, CAN bus.
 
@@ -101,8 +125,7 @@ The HDF5 library is built statically by `hdf5-metno` (needs CMake and a C compil
 ## Running from the web
 
 The board view also builds to WebAssembly ([docs/wasm](docs/wasm)) and is published at `docs/sil/`.
-A browser can't start QEMU, so QEMU and the harness lockstep run on a host under the bridge,
-and the page talks to it over WebSocket:
+The simulation runs on a host under the bridge, and the page talks to it over WebSocket:
 
 ```bash
 devkit-mpc5744p-sil examples/serve.toml
@@ -136,6 +159,7 @@ Frames sent with `cansend vcan0` show up in the CAN traffic panel:
 
 | Repository | Role | Docs |
 |---|---|---|
-| [qemu-powerpc-e200-eabi](https://github.com/dapperfu/qemu-powerpc-e200-eabi) | The emulator that drives the stack: e200z4/VLE, `devkit-mpc5744p`, SIL bridge, FlexCAN bound to SocketCAN | [site](https://dapperfu.github.io/qemu-powerpc-e200-eabi/) |
+| [e200-rs](https://github.com/dapperfu/e200-rs) | The simulator in this program: MPC5744P and MPC5748G with their DEVKIT boards | [docs](https://github.com/dapperfu/e200-rs/tree/main/docs) |
+| [qemu-powerpc-e200-eabi](https://github.com/dapperfu/qemu-powerpc-e200-eabi) | A QEMU fork with the same board, which this program used before | [site](https://dapperfu.github.io/qemu-powerpc-e200-eabi/) |
 | [qemu-eabivle-sil](https://github.com/dapperfu/qemu-eabivle-sil) | Abstract HIL in software: CAN, ADC, GPIO, PIT, PWM, UART/LIN; benchmarks the stack by running all of the Examples | [site](https://dapperfu.github.io/qemu-eabivle-sil/) |
 | **DEVKIT-MPC5744P-SIL** (this repo) | This GUI | [site](https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/) |

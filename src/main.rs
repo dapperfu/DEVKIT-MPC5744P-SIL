@@ -1,50 +1,33 @@
-//! DEVKIT-MPC5744P board window. D7 follows Hello_World_FreeRTOS on the
-//! e200 QEMU harness (docs/system/ppc/e200-sil.rst in the qemu tree).
+//! DEVKIT-MPC5744P board window on the e200-rs simulator, which runs in this
+//! process (machine.rs).
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
 
 mod capture;
 mod config;
 mod dbc;
 mod hostcan;
 mod link;
+mod machine;
 mod plot;
 mod record;
 mod serve;
+#[cfg(any(windows, test))]
+mod socketcand;
 #[cfg(windows)]
 mod win;
 mod xcp;
 use config::{Config, Format};
-use link::{Endpoint, Stream};
+use link::Endpoint;
+use machine::{Lights, Local, Machine, Remote};
 use record::{CalEvent, Recording, Sample};
 
-/// The e200 fork's emulator. The fork builds the DEVKIT boards into the
-/// e200-softmmu target only, and the installed toolchain's qemu-system-ppc
-/// predates its XOSC, PLLDIG and MC_ME models. It is looked up on PATH, then
-/// beside this program; E200_QEMU overrides it with an explicit path.
-const QEMU_DEFAULT: &str = if cfg!(windows) { "qemu-system-e200.exe" } else { "qemu-system-e200" };
-
-fn qemu_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("E200_QEMU") {
-        return PathBuf::from(p);
-    }
-    std::env::var_os("PATH")
-        .iter()
-        .flat_map(std::env::split_paths)
-        .chain(std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)))
-        .map(|d| d.join(QEMU_DEFAULT))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from(QEMU_DEFAULT))
-}
 const BOARD_JPEG: &[u8] = include_bytes!("../assets/devkit-mpc5744p.jpg");
 
 /// Center of D7 on the photograph, as a fraction of the image width and height.
@@ -71,6 +54,10 @@ const J1_RETURN: &str = "PB6";
 
 /// Lines the CAN window keeps before it drops the oldest.
 const CAN_LINES: usize = 5000;
+
+/// Virtual time between two SYNCs, in ns: the window acts on the board and
+/// samples it only there.
+const QUANTUM: u64 = 1_000_000;
 
 /// Samples kept for the plot: 60 s at one per 1 ms SYNC.
 const HIST: usize = 60_000;
@@ -109,13 +96,6 @@ impl CanBind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Channel {
-    Red,
-    Green,
-    Blue,
-}
-
 #[derive(Default)]
 struct Board {
     red: bool,
@@ -125,7 +105,7 @@ struct Board {
     j1: [bool; 5],
     j1_return_low: bool,
     status: String,
-    /// What the CAN bus of the running QEMU is bridged to, or why it is not.
+    /// What the CAN bus of the running board is bridged to, or why it is not.
     can_host: Option<Result<Option<String>, String>>,
     /// Virtual time of the last SYNC, in ns.
     t: u64,
@@ -146,13 +126,12 @@ struct Board {
     speedup: f64,
 }
 
-/// Run control for one QEMU session, shared by the window and the harness thread.
+/// Run control for one simulation, shared by the window and the harness thread.
 struct Ctrl {
     state: Mutex<CtrlState>,
     cv: Condvar,
-    child: Mutex<Option<Child>>,
-    /// The sil socket and the next harness `seq`, once HELLO has gone out.
-    sil: Mutex<Option<(Stream, i64)>>,
+    /// Inputs set in the window and not yet given to the board.
+    drives: Mutex<Vec<(String, u32)>>,
 }
 
 struct CtrlState {
@@ -183,24 +162,14 @@ impl Ctrl {
                 hold_at: None,
             }),
             cv: Condvar::new(),
-            child: Mutex::new(None),
-            sil: Mutex::new(None),
+            drives: Mutex::new(Vec::new()),
         }
     }
 
-    /// Sends one harness message, giving it the next `seq`.
-    fn send(&self, mut msg: Value) -> Result<(), String> {
-        let mut sil = self.sil.lock().expect("sil lock");
-        let (stream, seq) = sil.as_mut().ok_or("harness not connected")?;
-        msg["v"] = json!(2);
-        msg["seq"] = json!(*seq);
-        *seq += 1;
-        send_line(stream, &msg)
-    }
-
-    /// DRIVE on a board part: `part:SW1` 0/1, `part:RV1` 0..4095.
+    /// Drives a board part from the next quantum on: `part:SW1` 0/1,
+    /// `part:RV1` 0..4095.
     fn drive(&self, id: &str, value: u32) {
-        let _ = self.send(json!({"type": "DRIVE", "id": id, "value": value}));
+        self.drives.lock().expect("drives lock").push((id.to_string(), value));
     }
 
     fn update(&self, f: impl FnOnce(&mut CtrlState)) {
@@ -212,17 +181,9 @@ impl Ctrl {
         self.state.lock().expect("ctrl lock").running
     }
 
-    /// Ends the session: QEMU is killed, which closes the sil socket.
+    /// Ends the session at the next quantum.
     fn shutdown(&self) {
         self.update(|s| s.quit = true);
-        self.kill();
-    }
-
-    fn kill(&self) {
-        if let Some(mut child) = self.child.lock().expect("child lock").take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
     }
 
     fn quitting(&self) -> bool {
@@ -235,57 +196,46 @@ impl Ctrl {
         (s.speed, s.max, s.pace_gen)
     }
 
-    /// Blocks at the SYNC at virtual time `t` until the machine may run one
-    /// more quantum. Returns None on quit, otherwise whether it had to wait.
-    fn wait_turn(&self, t: u64) -> Option<bool> {
+    /// Whether the board may run one more quantum from the SYNC at virtual
+    /// time `t`. Waits a moment for it, unless `poll`.
+    fn turn(&self, t: u64, poll: bool) -> Turn {
         let mut state = self.state.lock().expect("ctrl lock");
-        let mut waited = false;
-        loop {
+        for wait in [!poll, false] {
             if state.quit {
-                return None;
+                return Turn::Quit;
             }
             let held = state.hold_at.is_some_and(|h| t >= h);
             if !held && state.running {
-                return Some(waited);
+                return Turn::Go;
             }
             if !held && state.steps > 0 {
                 state.steps -= 1;
-                return Some(waited);
+                return Turn::Go;
             }
-            waited = true;
-            state = self
-                .cv
-                .wait_timeout(state, Duration::from_millis(100))
-                .expect("ctrl lock")
-                .0;
+            if wait {
+                state = self.cv.wait_timeout(state, Duration::from_millis(100)).expect("ctrl lock").0;
+            }
+        }
+        Turn::Hold
+    }
+
+    /// Sleeps until `due`, or until the speed changes or the session ends.
+    fn sleep_until(&self, due: Instant, pace_gen: u64) {
+        let mut state = self.state.lock().expect("ctrl lock");
+        while !state.quit && state.pace_gen == pace_gen {
+            let Some(left) = due.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                return;
+            };
+            state = self.cv.wait_timeout(state, left).expect("ctrl lock").0;
         }
     }
 }
 
-/// Ends QEMU before the directory with its files is removed: Windows does
-/// not delete files that are open.
-struct Sim<'a> {
-    ctrl: &'a Ctrl,
-    _dir: tempfile_dir::Dir,
-}
-
-impl Drop for Sim<'_> {
-    fn drop(&mut self) {
-        self.ctrl.kill();
-    }
-}
-
-mod tempfile_dir {
-    use std::fs;
-    use std::path::PathBuf;
-
-    pub struct Dir(pub PathBuf);
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Turn {
+    Go,
+    Hold,
+    Quit,
 }
 
 const USAGE: &str = "usage: devkit-mpc5744p-sil [CONFIG.toml | PROGRAM.elf]
@@ -339,7 +289,7 @@ fn main() -> eframe::Result {
         std::process::exit(2);
     }
     // One board per ELF: each further ELF runs as its own process (own
-    // window, own QEMU) from the same config, told which ELF is its own.
+    // window, own simulation) from the same config, told which ELF is its own.
     let mut children = Vec::new();
     let k = match std::env::var(BOARD_ENV).ok().and_then(|v| v.parse::<usize>().ok()) {
         Some(k) if k < n => k,
@@ -398,40 +348,58 @@ fn main() -> eframe::Result {
 struct Session {
     board: Arc<Mutex<Board>>,
     ctrl: Arc<Ctrl>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+/// What a session simulates and what it is joined to.
+struct Setup {
+    elf: PathBuf,
+    can: CanBind,
+    gdb: Option<u16>,
+    snoop: Option<xcp::Snoop>,
+    /// `[sim] attach`: control this server instead of a simulation of our own.
+    attach: Option<Endpoint>,
+    /// Where RV1 stands at the start.
+    rv1: u16,
 }
 
 impl Session {
-    fn start(
-        elf: PathBuf,
-        can: CanBind,
-        gdb: Option<u16>,
-        snoop: Option<xcp::Snoop>,
-        attach: Option<(Endpoint, Endpoint)>,
-    ) -> Self {
-        let status = if attach.is_some() {
-            format!("attaching to {}", elf.display())
-        } else {
-            format!("starting QEMU with {}", elf.display())
+    fn start(setup: Setup) -> Self {
+        let status = match &setup.attach {
+            Some(at) => format!("attaching to {at}"),
+            None => format!("starting {}", setup.elf.display()),
         };
         let board = Arc::new(Mutex::new(Board {
             status,
+            rv1: setup.rv1,
             ..Default::default()
         }));
         let ctrl = Arc::new(Ctrl::new());
+        ctrl.drive("part:RV1", u32::from(setup.rv1));
         let (b, c) = (Arc::clone(&board), Arc::clone(&ctrl));
-        thread::spawn(move || run_qemu(b, c, elf, can, gdb, snoop, attach));
-        Self { board, ctrl }
+        let thread = Some(thread::spawn(move || simulate(b, c, setup)));
+        Self { board, ctrl, thread }
     }
 
-    /// A session with no QEMU behind it, for a window opened with QEMU stopped.
+    /// A session with nothing behind it, for a window opened with the
+    /// simulation stopped.
     fn stopped() -> Self {
         let ctrl = Arc::new(Ctrl::new());
-        ctrl.update(|s| s.quit = true);
+        ctrl.shutdown();
         let board = Arc::new(Mutex::new(Board {
-            status: "QEMU stopped".into(),
+            status: "simulation stopped".into(),
             ..Default::default()
         }));
-        Self { board, ctrl }
+        Self { board, ctrl, thread: None }
+    }
+
+    /// Ends the simulation and waits for it, so that its GDB port and CAN
+    /// interface are free for the next one.
+    fn end(&mut self) {
+        self.ctrl.shutdown();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -491,11 +459,11 @@ struct View {
     record: Option<config::Record>,
     /// The other ELFs started with this one (their boards run in child processes).
     peers: Vec<PathBuf>,
-    /// QEMU is started with its gdbstub on `gdb_port`.
+    /// The simulation has a GDB server on `gdb_port`.
     gdb: bool,
     gdb_port: u16,
-    /// `[sim] attach` and `[sim] qmp`: connect to a machine already running.
-    attach: Option<(Endpoint, Endpoint)>,
+    /// `[sim] attach`: the `e200-sim serve` to control.
+    attach: Option<Endpoint>,
     /// Run speed, a multiple of real time, and run-as-fast-as-possible.
     speed: f64,
     max: bool,
@@ -563,19 +531,20 @@ impl View {
     }
 
     fn start_session(&mut self) {
-        self.session = Session::start(
-            self.elf.clone(),
-            self.can_bind.clone(),
-            self.gdb.then_some(self.gdb_port),
-            self.snoop(),
-            self.attach.clone(),
-        );
+        self.session = Session::start(Setup {
+            elf: self.elf.clone(),
+            can: self.can_bind.clone(),
+            gdb: self.gdb.then_some(self.gdb_port),
+            snoop: self.snoop(),
+            attach: self.attach.clone(),
+            rv1: self.pot as u16,
+        });
         self.push_pace();
         self.hold = None;
     }
 
     fn load(&mut self, elf: PathBuf) {
-        self.session.ctrl.shutdown();
+        self.session.end();
         self.elf = elf;
         self.save_cfg_recording();
         self.start_session();
@@ -586,10 +555,10 @@ impl View {
         }
     }
 
-    fn stop_qemu(&mut self) {
-        self.session.ctrl.shutdown();
+    fn stop_sim(&mut self) {
+        self.session.end();
         self.save_cfg_recording();
-        set_status(&self.session.board, "QEMU stopped");
+        set_status(&self.session.board, "simulation stopped");
     }
 
     /// Hands the speed to the harness; pacing starts over from here.
@@ -844,8 +813,7 @@ impl View {
                 }
             });
         });
-        let connected = self.session.ctrl.sil.lock().expect("sil lock").is_some();
-        if connected && self.sent_pot != Some(self.pot) {
+        if self.sent_pot != Some(self.pot) {
             self.session.ctrl.drive("part:RV1", self.pot);
             self.session.board.lock().expect("board lock").rv1 = self.pot as u16;
             self.sent_pot = Some(self.pot);
@@ -957,7 +925,7 @@ impl View {
                     if bind != before {
                         self.can_bind = bind;
                         ui.close();
-                        // A stopped QEMU takes the new bus when it is started.
+                        // A stopped simulation takes the new bus when it is started.
                         if !self.session.ctrl.quitting() {
                             self.load(self.elf.clone());
                         }
@@ -980,7 +948,7 @@ impl View {
     }
 
     /// Two rows. Top: running the simulation (run control, speed, time,
-    /// QEMU). Bottom: getting data out (screenshot, video, recording) and
+    /// start and stop). Bottom: getting data out (screenshot, video, recording) and
     /// the connections (GDB, CAN).
     fn tool_bar(&mut self, ctx: &egui::Context, t: u64, speedup: f64) {
         egui::TopBottomPanel::top("tools").show(ctx, |ui| {
@@ -1028,10 +996,10 @@ impl View {
                 ui.monospace(format!("t = {:>10.3} s", t as f64 / 1e9));
                 ui.separator();
                 if alive {
-                    if ui.button("⏏ Stop QEMU").on_hover_text("Kill QEMU").clicked() {
-                        self.stop_qemu();
+                    if ui.button("⏏ Power off").on_hover_text("End the simulation").clicked() {
+                        self.stop_sim();
                     }
-                } else if ui.button("⏻ Start QEMU").on_hover_text("Start QEMU with the loaded ELF").clicked() {
+                } else if ui.button("⏻ Power on").on_hover_text("Start the loaded ELF from reset").clicked() {
                     self.load(self.elf.clone());
                 }
                 let name = self
@@ -1113,23 +1081,24 @@ impl View {
                     }
                 }
                 ui.separator();
+                let own = self.attach.is_none();
                 let gdb_toggled = ui
-                    .checkbox(&mut self.gdb, "GDB server")
-                    .on_hover_text(format!("Start QEMU with its gdbstub: target remote :{}", self.gdb_port))
+                    .add_enabled(own, egui::Checkbox::new(&mut self.gdb, "GDB server"))
+                    .on_hover_text(format!("Restart with a GDB server: target remote 127.0.0.1:{}", self.gdb_port))
                     .changed();
-                ui.add_enabled(!self.gdb, egui::DragValue::new(&mut self.gdb_port).range(1024..=65535));
-                // The gdbstub is a QEMU option: a running QEMU restarts to take it.
+                ui.add_enabled(own && !self.gdb, egui::DragValue::new(&mut self.gdb_port).range(1024..=65535));
+                // The GDB server opens with the simulation, so a running one restarts.
                 if gdb_toggled && alive {
                     self.load(self.elf.clone());
                 }
                 ui.separator();
                 if !alive {
-                    // QEMU is stopped: the bus can be changed before it starts.
+                    // The bus can be changed before the simulation starts.
                     self.can_picker(ui);
                 } else {
                     let host = self.session.board.lock().expect("board lock").can_host.clone();
                     match host.unwrap_or_else(|| self.can_bind.resolve()) {
-                        Ok(Some(i)) => ui.label(format!("CAN ⇄ {i}")).on_hover_text("Stop QEMU to change the CAN bus"),
+                        Ok(Some(i)) => ui.label(format!("CAN ⇄ {i}")).on_hover_text("Power off to change the CAN bus"),
                         Ok(None) => ui.weak("CAN not bound"),
                         Err(e) => ui
                             .colored_label(ui.visuals().warn_fg_color, "CAN not connected")
@@ -1140,7 +1109,7 @@ impl View {
         });
     }
 
-    /// The toolbar's CAN bus editor, shown while QEMU is stopped.
+    /// The toolbar's CAN bus editor, shown while the simulation is stopped.
     fn can_picker(&mut self, ui: &mut egui::Ui) {
         ui.label("CAN ⇄");
         let mut bind = self.can_bind.clone();
@@ -1340,10 +1309,7 @@ impl View {
             peers,
             gdb: cfg.sim.gdb.is_some(),
             gdb_port: cfg.sim.gdb.unwrap_or(1234),
-            attach: match (cfg.sim.attach.clone(), cfg.sim.qmp.clone()) {
-                (Some(sil), Some(qmp)) => Some((sil, qmp)),
-                _ => None,
-            },
+            attach: cfg.sim.attach.clone(),
             speed: cfg.sim.speed,
             max: cfg.sim.max,
             cal_cfg: cfg.calibration,
@@ -1612,366 +1578,187 @@ fn paint_channel(ui: &egui::Ui, center: egui::Pos2, radius: f32, on: bool, color
     ui.painter().circle_filled(center, radius, color);
 }
 
-fn run_qemu(
-    board: Arc<Mutex<Board>>,
-    ctrl: Arc<Ctrl>,
-    elf: PathBuf,
-    can: CanBind,
-    gdb: Option<u16>,
-    snoop: Option<xcp::Snoop>,
-    attach: Option<(Endpoint, Endpoint)>,
-) {
-    let result = run_qemu_inner(&board, &ctrl, &elf, &can, gdb, snoop, attach);
-    if !ctrl.quitting() {
-        match result {
-            Err(err) => set_status(&board, err),
-            Ok(()) => set_status(&board, "QEMU exited"),
-        }
+/// The harness thread: one simulation from start to end.
+fn simulate(board: Arc<Mutex<Board>>, ctrl: Arc<Ctrl>, setup: Setup) {
+    // A crash of the simulator ends the session, not the window.
+    let run = std::panic::AssertUnwindSafe(|| simulate_inner(&board, &ctrl, setup));
+    let result = std::panic::catch_unwind(run)
+        .unwrap_or_else(|_| Err("e200-rs crashed; the reason is on standard error".into()));
+    if let (Err(e), false) = (result, ctrl.quitting()) {
+        eprintln!("{e}");
+        set_status(&board, e);
     }
     ctrl.shutdown();
 }
 
-/// Purpose: Open the board window on a machine a test already started.
-/// Rationale: Pytest owns QEMU; the GUI must not spawn a second process.
-/// Assumptions: `[sim] attach` and `[sim] qmp` name sockets that already exist.
-/// Constraints: QEMU still accepts one SIL chardev client.
+/// Purpose: Build the simulation, or open the window on one a test already started.
+/// Rationale: With `[sim] attach` the test owns the server; the GUI must not start its own.
+/// Constraints: `e200-sim serve` takes one client at a time.
 /// Reference: Req: SRS106, plans/20261224_225301_sil-tools-pytest-suite-gaps.md
-fn run_qemu_inner(
-    board: &Arc<Mutex<Board>>,
-    ctrl: &Ctrl,
-    elf: &Path,
-    can: &CanBind,
-    gdb: Option<u16>,
-    snoop: Option<xcp::Snoop>,
-    attach: Option<(Endpoint, Endpoint)>,
-) -> Result<(), String> {
-    let qemu_log = Arc::new(Mutex::new(String::new()));
-    let (sil_end, qmp_end, _held) = if let Some((sil, qmp)) = attach {
-        sil.check().map_err(|e| format!("SIL: {e}"))?;
-        qmp.check().map_err(|e| format!("QMP: {e}"))?;
-        (sil, qmp, None)
-    } else {
-        let qemu = qemu_path();
-        if !qemu.is_file() {
-            return Err(format!("QEMU is not at {} (put it on PATH or set E200_QEMU)", qemu.display()));
-        }
-        if !elf.is_file() {
-            return Err(format!("ELF is not at {}", elf.display()));
-        }
-        static SESSION: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "devkit-sil-{}-{}",
-            std::process::id(),
-            SESSION.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let held = Sim {
-            ctrl,
-            _dir: tempfile_dir::Dir(dir.clone()),
-        };
-        let (sil_end, qmp_end) = Endpoint::pair(&dir).map_err(|e| e.to_string())?;
-        let can_path = dir.join("can0.log");
-        // A missing interface is reported but does not stop the simulation.
-        let can_host = match can.resolve() {
-            Ok(Some(i)) => hostcan::ready(&qemu).map(|()| Some(i)),
-            other => other,
-        };
-        board.lock().expect("board lock").can_host = Some(can_host.clone());
-        let (host_if, can_note) = match can_host {
-            Ok(Some(i)) => (Some(i.clone()), format!("CAN bridged to {i}")),
-            Ok(None) => (None, String::new()),
-            Err(e) => {
-                eprintln!("CAN is not connected to the host: {e}");
-                (None, e)
-            }
-        };
-        let mut cmd = Command::new(&qemu);
-        #[cfg(windows)]
-        win::quiet(&mut cmd);
-        cmd.args(["-object", "can-bus,id=canbus0"]);
-        // The host backends must come after the bus they link to.
-        if let Some(i) = &host_if {
-            cmd.args(["-object", &hostcan::qemu_object(i)]);
-        }
-        if let Some(port) = gdb {
-            cmd.args(["-gdb", &format!("tcp::{port}")]);
-        }
-        let mut child = cmd
-            .args([
-                "-display",
-                "none",
-                "-M",
-                "devkit-mpc5744p,sil=sil,sil-strict=on,canbus0=canbus0",
-                "-object",
-                &format!(
-                    "can-host-candump,id=canlog0,file={},if=can0,canbus=canbus0",
-                    can_path.display()
-                ),
-                "-chardev",
-                &format!("socket,id=sil,{}", sil_end.chardev()),
-                "-chardev",
-                &format!("socket,id=qmp,{}", qmp_end.chardev()),
-                "-mon",
-                "chardev=qmp,mode=control",
-                "-icount",
-                "shift=4,sleep=off",
-                "-kernel",
-            ])
-            .arg(elf)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("could not start {}: {e}", qemu.display()))?;
-
-        let stderr = child.stderr.take();
-        let err_board = Arc::clone(board);
-        let err_log = Arc::clone(&qemu_log);
-        if let Some(stderr) = stderr {
-            thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
-                    if !line.is_empty() {
-                        *err_log.lock().expect("qemu log") = line.clone();
-                        set_status(&err_board, line);
-                    }
-                }
-            });
-        }
-
-        *ctrl.child.lock().expect("child lock") = Some(child);
-        if !can_note.is_empty() {
-            set_status(board, can_note);
-        }
-        if ctrl.quitting() {
-            return Ok(());
-        }
-        let can_board = Arc::clone(board);
-        thread::spawn(move || tail_can(&can_path, &can_board, snoop));
-        (sil_end, qmp_end, Some(held))
-    };
-
-    let qmp = qmp_end.connect().map_err(|err| qemu_failure(ctrl, &qemu_log, err))?;
-    let hash = map_hash(qmp)?;
-    let sil = sil_end.connect()?;
-    let reader = BufReader::new(sil.try_clone().map_err(|e| e.to_string())?);
-    *ctrl.sil.lock().expect("sil lock") = Some((sil, 0));
-    let hello = |count: Vec<String>| {
-        ctrl.send(json!({
-            "type": "HELLO",
-            "version": 2,
-            "board": "DEVKIT-MPC5744P",
-            "rev": "E1",
-            "soc": "MPC5744P",
-            "map_hash": hash,
-            "mode": "lockstep",
-            "quantum_ns": 1_000_000,
-            "observe": "events",
-            "count": count
-        }))
-    };
-    // Pad nets are counted, one COUNT per quantum, instead of one OBSERVE
-    // per edge: a 100 kHz PWM pad is 200,000 OBSERVE messages a second and
-    // the window reads only the led: events. READY names the pad nets, so
-    // the first HELLO counts nothing and the second counts every pad net.
-    let mut lines = reader.lines();
-    // Each HELLO answers READY and then SYNCs afresh, so everything up to
-    // the second READY, the first session's SYNC among it, is dropped.
-    let mut until_ready = || -> Result<Value, String> {
-        loop {
-            let line = lines
-                .next()
-                .ok_or("harness closed before READY")?
-                .map_err(|e| e.to_string())?;
-            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            match msg.get("type").and_then(Value::as_str) {
-                Some("READY") => return Ok(msg),
-                Some("ERROR") => return Err(format!("HELLO: {line}")),
-                _ => {}
-            }
+fn machine(board: &Mutex<Board>, ctrl: &Ctrl, setup: &Setup) -> Result<Box<dyn Machine>, String> {
+    if let Some(at) = &setup.attach {
+        let remote = Remote::attach(at, &|| ctrl.quitting())?;
+        // Its bus belongs to the server (`--can`).
+        board.lock().expect("board lock").can_host = Some(Ok(None));
+        return Ok(Box::new(remote));
+    }
+    // A missing interface is reported but does not stop the simulation.
+    let opened = setup.can.resolve().and_then(|name| match name {
+        Some(n) => hostcan::open(&n).map(|port| Some((n, port))),
+        None => Ok(None),
+    });
+    let (port, host) = match opened {
+        Ok(Some((name, port))) => (Some(port), Ok(Some(name))),
+        Ok(None) => (None, Ok(None)),
+        Err(e) => {
+            eprintln!("CAN is not connected to the host: {e}");
+            (None, Err(e))
         }
     };
-    hello(Vec::new())?;
-    let ready = until_ready()?;
-    // The J1 LED pads and their return are observed, not counted: they
-    // change at most 64 times a second.
-    hello(
-        pad_nets(&ready)
-            .into_iter()
-            .filter(|n| n != J1_RETURN && !J1_LEDS.iter().any(|l| l.0 == n))
-            .collect(),
-    )?;
-    until_ready()?;
-    set_status(board, "harness ready");
+    let local = Local::new(&setup.elf, port, setup.gdb)?;
+    board.lock().expect("board lock").can_host = Some(host);
+    Ok(Box::new(local))
+}
 
+fn simulate_inner(board: &Mutex<Board>, ctrl: &Ctrl, mut setup: Setup) -> Result<(), String> {
+    let mut machine = machine(board, ctrl, &setup)?;
+    let mut snoop = setup.snoop.take();
+    {
+        let mut b = board.lock().expect("board lock");
+        b.status = match &b.can_host {
+            Some(Ok(Some(i))) => format!("running, CAN bridged to {i}"),
+            Some(Err(e)) => e.clone(),
+            _ => "running".into(),
+        };
+    }
     let mut origin: Option<(u64, Instant)> = None;
     let mut pace_gen = u64::MAX;
     // (virtual ns, wall) at the start of the speed measurement.
     let mut meter: Option<(u64, Instant)> = None;
-    for line in lines {
-        let line = line.map_err(|e| e.to_string())?;
-        let msg: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        match msg.get("type").and_then(Value::as_str) {
-            Some("OBSERVE") => {
-                if let Some((channel, on)) = led_from_observe(&msg) {
-                    let mut board = board.lock().expect("board lock");
-                    match channel {
-                        Channel::Red => board.red = on,
-                        Channel::Green => board.green = on,
-                        Channel::Blue => board.blue = on,
-                    }
-                    board.status = "Hello_World_FreeRTOS".to_string();
-                } else if let Some((net, high)) = net_from_observe(&msg) {
-                    let mut board = board.lock().expect("board lock");
-                    if net == J1_RETURN {
-                        board.j1_return_low = !high;
-                    } else if let Some(i) = J1_LEDS.iter().position(|l| l.0 == net) {
-                        board.j1[i] = high;
-                    }
-                }
+    loop {
+        let t = machine.now();
+        let lights = machine.lights()?;
+        let frames = machine.frames()?;
+        let note = machine.note();
+        {
+            let mut b = board.lock().expect("board lock");
+            b.sync(t, lights);
+            for f in &frames {
+                b.can_frame(&machine::candump_log(f), &mut snoop);
             }
-            Some("SYNC") => {
-                let t = msg.get("t").and_then(Value::as_u64).unwrap_or(0);
-                {
-                    let mut b = board.lock().expect("board lock");
-                    b.t = t;
-                    let sample = Sample {
-                        t,
-                        red: b.red,
-                        green: b.green,
-                        blue: b.blue,
-                        sw1: b.sw[0],
-                        sw2: b.sw[1],
-                        rv1: b.rv1,
-                    };
-                    if let Some(rec) = b.rec.as_mut() {
-                        rec.samples.push(sample);
-                    }
-                    if b.hist.len() >= HIST {
-                        b.hist.pop_front();
-                    }
-                    b.hist.push_back(sample);
-                }
-                let (speed, max, gen) = ctrl.pace();
-                if gen != pace_gen {
-                    pace_gen = gen;
-                    origin = None;
-                    meter = None;
-                }
-                let before = Instant::now();
-                match ctrl.wait_turn(t) {
-                    None => break,
-                    // Pacing starts over after a stop or a capture hold.
-                    Some(true) => {
-                        origin = Some((t, Instant::now()));
-                        if before.elapsed() > Duration::from_millis(250) {
-                            meter = None;
-                        }
-                    }
-                    Some(false) => {}
-                }
-                if !max {
-                    let start = *origin.get_or_insert((t, Instant::now()));
-                    let virt = t.saturating_sub(start.0) as f64 / 1e9;
-                    let due = start.1 + Duration::from_secs_f64(virt / speed);
-                    if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                        thread::sleep(wait);
-                    }
-                }
-                let m = *meter.get_or_insert((t, Instant::now()));
-                let wall = m.1.elapsed().as_secs_f64();
-                if wall >= 0.5 {
-                    board.lock().expect("board lock").speedup = t.saturating_sub(m.0) as f64 / 1e9 / wall;
-                    meter = Some((t, Instant::now()));
-                }
-                let sync_seq = msg.get("seq").and_then(Value::as_i64).unwrap_or(0);
-                ctrl.send(json!({"type": "CONTINUE", "ref": sync_seq}))?;
+            if let Some(n) = note {
+                eprintln!("{n}");
+                b.status = n;
             }
-            Some("ERROR") => {
-                let code = msg.get("code").and_then(Value::as_str).unwrap_or("error");
-                let message = msg.get("message").and_then(Value::as_str).unwrap_or("");
-                set_status(board, format!("{code} {message}"));
-            }
-            Some("READY") => set_status(board, "harness ready"),
-            _ => {}
         }
-        // An attached machine has no child here; its end closes the socket.
-        let exited = ctrl
-            .child
-            .lock()
-            .expect("child lock")
-            .as_mut()
-            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
-        if exited || ctrl.quitting() {
-            break;
+        let (speed, max, gen) = ctrl.pace();
+        if gen != pace_gen {
+            pace_gen = gen;
+            origin = None;
+            meter = None;
+        }
+        // Wait for the window: stopped, or held for a capture.
+        let before = Instant::now();
+        let mut waited = false;
+        loop {
+            match ctrl.turn(t, waited) {
+                Turn::Quit => return Ok(()),
+                Turn::Go => break,
+                Turn::Hold => {
+                    waited = true;
+                    machine.idle()?;
+                }
+            }
+        }
+        // Pacing starts over after a stop or a capture hold.
+        if waited {
+            origin = None;
+        }
+        if before.elapsed() > Duration::from_millis(250) {
+            meter = None;
+        }
+        if !max {
+            let start = *origin.get_or_insert((t, Instant::now()));
+            let virt = t.saturating_sub(start.0) as f64 / 1e9;
+            ctrl.sleep_until(start.1 + Duration::from_secs_f64(virt / speed), pace_gen);
+        }
+        let m = *meter.get_or_insert((t, Instant::now()));
+        let wall = m.1.elapsed().as_secs_f64();
+        if wall >= 0.5 {
+            board.lock().expect("board lock").speedup = t.saturating_sub(m.0) as f64 / 1e9 / wall;
+            meter = Some((t, Instant::now()));
+        }
+        let drives = std::mem::take(&mut *ctrl.drives.lock().expect("drives lock"));
+        for (id, value) in drives {
+            machine.drive(&id, value)?;
+        }
+        let until = (t / QUANTUM + 1) * QUANTUM;
+        while !machine.run(until)? {
+            // A debugger holds the target; that time does not count.
+            origin = None;
+            meter = None;
+            if ctrl.quitting() {
+                return Ok(());
+            }
         }
     }
-    Ok(())
 }
 
-/// Follows the can-host-candump log and appends each frame to the board.
-/// The log is closed when QEMU exits and the temporary directory goes away.
-fn tail_can(path: &Path, board: &Arc<Mutex<Board>>, mut snoop: Option<xcp::Snoop>) {
-    let start = Instant::now();
-    let file = loop {
-        match std::fs::File::open(path) {
-            Ok(f) => break f,
-            Err(_) if start.elapsed() < Duration::from_secs(5) => {
-                thread::sleep(Duration::from_millis(50))
-            }
-            Err(_) => return,
+impl Board {
+    /// Takes over what the board shows at a SYNC, and samples it.
+    fn sync(&mut self, t: u64, lights: Lights) {
+        self.t = t;
+        [self.red, self.green, self.blue] = lights.d7;
+        self.j1 = lights.j1;
+        self.j1_return_low = lights.j1_return_low;
+        let sample = Sample {
+            t,
+            red: self.red,
+            green: self.green,
+            blue: self.blue,
+            sw1: self.sw[0],
+            sw2: self.sw[1],
+            rv1: self.rv1,
+        };
+        if let Some(rec) = self.rec.as_mut() {
+            rec.samples.push(sample);
         }
-    };
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    loop {
-        match reader.read_line(&mut line) {
-            Ok(0) => {
-                if !path.exists() {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Ok(_) if line.ends_with('\n') => {
-                if let Some(text) = candump_display(line.trim_end()) {
-                    let mut board = board.lock().expect("board lock");
-                    if board.can.len() >= CAN_LINES {
-                        board.can.drain(..CAN_LINES / 10);
-                    }
-                    board.can.push(text);
-                    if let Some(f) = dbc::parse_log_frame(line.trim_end()) {
-                        // Calibration reads and changes, stamped with virtual time.
-                        if let Some(s) = snoop.as_mut() {
-                            for mut e in s.feed(&f) {
-                                e.t = board.t;
-                                if let Some(rec) = board.rec.as_mut() {
-                                    rec.cal.push(e.clone());
-                                }
-                                board.status = format!(
-                                    "calibration {} {} = {}",
-                                    e.name,
-                                    if e.write { "changed" } else { "read" },
-                                    e.value
-                                );
-                                board.cal.push(e);
-                            }
-                        }
-                        if board.frames.len() >= CAN_LINES {
-                            board.frames.drain(..CAN_LINES / 10);
-                        }
-                        board.frames.push(f);
-                    }
-                }
-                line.clear();
-            }
-            Ok(_) => thread::sleep(Duration::from_millis(5)),
-            Err(_) => return,
+        if self.hist.len() >= HIST {
+            self.hist.pop_front();
         }
+        self.hist.push_back(sample);
+    }
+
+    /// Adds a CAN frame, given as a `candump -l` log line.
+    fn can_frame(&mut self, line: &str, snoop: &mut Option<xcp::Snoop>) {
+        let Some(text) = candump_display(line) else {
+            return;
+        };
+        if self.can.len() >= CAN_LINES {
+            self.can.drain(..CAN_LINES / 10);
+        }
+        self.can.push(text);
+        let Some(f) = dbc::parse_log_frame(line) else {
+            return;
+        };
+        // Calibration reads and changes, stamped with virtual time.
+        for mut e in snoop.as_mut().map(|s| s.feed(&f)).into_iter().flatten() {
+            e.t = self.t;
+            if let Some(rec) = self.rec.as_mut() {
+                rec.cal.push(e.clone());
+            }
+            self.status = format!(
+                "calibration {} {} = {}",
+                e.name,
+                if e.write { "changed" } else { "read" },
+                e.value
+            );
+            self.cal.push(e);
+        }
+        if self.frames.len() >= CAN_LINES {
+            self.frames.drain(..CAN_LINES / 10);
+        }
+        self.frames.push(f);
     }
 }
 
@@ -2019,95 +1806,7 @@ fn hex_bytes(data: &str) -> Option<Vec<String>> {
     )
 }
 
-fn led_from_observe(msg: &Value) -> Option<(Channel, bool)> {
-    let id = msg.get("id").and_then(Value::as_str)?;
-    let channel = match id {
-        "led:D7-red" => Channel::Red,
-        "led:D7-green" => Channel::Green,
-        "led:D7-blue" => Channel::Blue,
-        _ => return None,
-    };
-    let on = match msg.get("value").and_then(Value::as_str)? {
-        "on" => true,
-        "off" => false,
-        _ => return None,
-    };
-    Some((channel, on))
-}
-
-/// A net's level from an OBSERVE of `net:NAME`: the name and whether it is high.
-fn net_from_observe(msg: &Value) -> Option<(&str, bool)> {
-    let net = msg
-        .get("id")
-        .and_then(Value::as_str)?
-        .strip_prefix("net:")?;
-    let high = match msg.get("value").and_then(Value::as_str)? {
-        "high" => true,
-        "low" => false,
-        _ => return None,
-    };
-    Some((net, high))
-}
-
-/// The board nets on MCU pads, from READY's `pads` list.
-fn pad_nets(ready: &Value) -> Vec<String> {
-    ready
-        .get("pads")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p.get("net").and_then(Value::as_str))
-        .map(str::to_string)
-        .collect()
-}
-
-fn map_hash(mut qmp: Stream) -> Result<String, String> {
-    let mut reader = BufReader::new(qmp.try_clone().map_err(|e| e.to_string())?);
-    let mut line = String::new();
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
-    send_line(&mut qmp, &json!({"execute": "qmp_capabilities"}))?;
-    line.clear();
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
-    send_line(
-        &mut qmp,
-        &json!({
-            "execute": "qom-get",
-            "arguments": {"path": "/machine/sil-bridge", "property": "map-hash"}
-        }),
-    )?;
-    line.clear();
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
-    let msg: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-    msg.get("return")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| format!("map-hash: {line}"))
-}
-
-fn send_line(stream: &mut Stream, value: &Value) -> Result<(), String> {
-    let mut bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    bytes.push(b'\n');
-    stream.write_all(&bytes).map_err(|e| e.to_string())
-}
-
-fn qemu_failure(ctrl: &Ctrl, log: &Mutex<String>, err: String) -> String {
-    thread::sleep(Duration::from_millis(150));
-    let line = log.lock().expect("qemu log").clone();
-    let dead = ctrl
-        .child
-        .lock()
-        .expect("child lock")
-        .as_mut()
-        .and_then(|child| child.try_wait().ok().flatten())
-        .is_some();
-    if dead && !line.is_empty() {
-        line
-    } else {
-        err
-    }
-}
-
-fn set_status(board: &Arc<Mutex<Board>>, status: impl Into<String>) {
+fn set_status(board: &Mutex<Board>, status: impl Into<String>) {
     if let Ok(mut board) = board.lock() {
         board.status = status.into();
     }
@@ -2117,27 +1816,50 @@ fn set_status(board: &Arc<Mutex<Board>>, status: impl Into<String>) {
 mod tests {
     use super::*;
 
+    /// The Hello World program, if it is there.
+    pub fn demo() -> Option<PathBuf> {
+        let elf = Path::new(env!("CARGO_MANIFEST_DIR")).join("Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf");
+        if !elf.is_file() {
+            eprintln!("not run: {} is missing", elf.display());
+            return None;
+        }
+        Some(elf)
+    }
+
+    /// Power off and on at once: the GDB port must be free again.
     #[test]
-    fn pad_nets_from_ready() {
-        let ready = serde_json::json!({"type":"READY","pads":[
-            {"pad":"PA11","net":"PA11"},{"pad":"PC12","net":"D7_RED"},{"pad":"PB0"}]});
-        assert_eq!(pad_nets(&ready), vec!["PA11", "D7_RED"]);
-        assert!(pad_nets(&serde_json::json!({"type":"READY"})).is_empty());
+    fn a_session_restarts() {
+        let Some(elf) = demo() else { return };
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        for _ in 0..3 {
+            let mut s = Session::start(Setup {
+                elf: elf.clone(),
+                can: CanBind::Off,
+                gdb: Some(port),
+                snoop: None,
+                attach: None,
+                rv1: 0,
+            });
+            let start = Instant::now();
+            while s.board.lock().unwrap().t < 5 * QUANTUM {
+                assert!(start.elapsed() < Duration::from_secs(20), "{}", s.board.lock().unwrap().status);
+                thread::sleep(Duration::from_millis(2));
+            }
+            s.end();
+            assert_eq!(s.board.lock().unwrap().status, "running");
+        }
     }
 
     #[test]
-    fn observe_on_and_off() {
-        let on = serde_json::json!({"type":"OBSERVE","id":"led:D7-red","value":"on"});
-        let off = serde_json::json!({"type":"OBSERVE","id":"led:D7-blue","value":"off"});
-        assert_eq!(led_from_observe(&on), Some((Channel::Red, true)));
-        assert_eq!(led_from_observe(&off), Some((Channel::Blue, false)));
-        let net = serde_json::json!({"type":"OBSERVE","id":"net:PA0","value":"high"});
-        assert_eq!(led_from_observe(&net), None);
-        assert_eq!(net_from_observe(&net), Some(("PA0", true)));
-        let low = serde_json::json!({"type":"OBSERVE","id":"net:PB6","value":"low"});
-        assert_eq!(net_from_observe(&low), Some(("PB6", false)));
-        let float = serde_json::json!({"type":"OBSERVE","id":"net:PE7","value":"float"});
-        assert_eq!(net_from_observe(&float), None);
+    fn turns() {
+        let c = Ctrl::new();
+        assert_eq!(c.turn(0, false), Turn::Go);
+        c.update(|s| s.hold_at = Some(5));
+        assert_eq!((c.turn(4, true), c.turn(5, true)), (Turn::Go, Turn::Hold));
+        c.update(|s| (s.hold_at, s.running, s.steps) = (None, false, 1));
+        assert_eq!((c.turn(5, true), c.turn(5, true)), (Turn::Go, Turn::Hold));
+        c.shutdown();
+        assert_eq!(c.turn(5, false), Turn::Quit);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The SIL board view for the browser.
 //!
-//! QEMU and the harness lockstep run on a host under `devkit-mpc5744p-sil --serve ADDR`.
+//! The simulation runs on a host under `devkit-mpc5744p-sil --serve ADDR`.
 //! This page connects to that bridge over WebSocket, draws D7, and drives SW1, SW2 and RV1.
 //! The bridge address comes from `?bridge=ws://host:port`, default `ws://localhost:8765`.
 

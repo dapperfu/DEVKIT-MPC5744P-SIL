@@ -1,7 +1,7 @@
-//! The CAN interfaces of the host and the QEMU object that joins one.
+//! The CAN interfaces of the host, and a port on one for the simulated bus.
 //!
 //! Linux: SocketCAN. Windows: vcan-rs, whose broker (`vcand`) names the
-//! interfaces and whose `vcan-gateway` opens them for QEMU over socketcand.
+//! interfaces and whose `vcan-gateway` opens them over socketcand.
 
 #[cfg(not(windows))]
 pub use linux::*;
@@ -12,7 +12,10 @@ pub use vcan_rs::*;
 mod linux {
     use std::path::Path;
 
+    use sim_native::can::{HostCan, SocketCan};
+
     pub const KIND: &str = "socketcan";
+    pub type Port = SocketCan;
 
     /// The CAN interfaces on the host (ARPHRD_CAN is type 280), sorted.
     pub fn ifaces() -> Vec<String> {
@@ -40,21 +43,15 @@ mod linux {
         ))
     }
 
-    /// Whether QEMU can open host interfaces at all: always.
-    pub fn ready(_qemu: &Path) -> Result<(), String> {
-        Ok(())
-    }
-
-    pub fn qemu_object(name: &str) -> String {
-        format!("can-host-socketcan,id=canhost0,if={name},canbus=canbus0")
+    /// Opens an interface. A real bus is allowed: the user has chosen it.
+    pub fn open(name: &str) -> Result<Port, String> {
+        SocketCan::open(name, HostCan::PhysicalAllowed).map_err(|e| format!("{name}: {e}"))
     }
 }
 
 #[cfg(windows)]
 mod vcan_rs {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::path::Path;
-    use std::process::Stdio;
+    use std::io::{BufRead, BufReader, Write};
     use std::sync::Mutex;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -62,6 +59,7 @@ mod vcan_rs {
     use serde_json::Value;
 
     use crate::link::connect_tcp;
+    pub use crate::socketcand::Port;
 
     pub const KIND: &str = "vcan-rs";
 
@@ -154,43 +152,14 @@ mod vcan_rs {
         }
     }
 
-    /// Whether this QEMU can open interfaces now. QEMU does not start when it
-    /// lacks the object or the gateway does not answer, so ask first.
-    pub fn ready(qemu: &Path) -> Result<(), String> {
-        let greeting = || -> std::io::Result<[u8; 6]> {
-            let mut s = connect_tcp(GATEWAY, TIMEOUT)?;
-            s.set_read_timeout(Some(TIMEOUT))?;
-            let mut hi = [0; 6];
-            s.read_exact(&mut hi)?;
-            Ok(hi)
-        };
-        match greeting() {
-            Ok(hi) if &hi == b"< hi >" => {}
-            Ok(_) => return Err(format!("the server at {GATEWAY} is not vcan-gateway")),
-            Err(e) => {
-                return Err(format!(
-                    "vcan-gateway does not answer at {GATEWAY} ({e}); \
-                     start it in Virtual CAN Manager (vcan-gui) under CAN tools, or run: vcan-gateway"
-                ))
-            }
-        }
-        let out = crate::win::quiet(&mut std::process::Command::new(qemu))
-            .args(["-object", "help"])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("{}: {e}", qemu.display()))?;
-        if String::from_utf8_lossy(&out.stdout).lines().any(|l| l.trim() == "can-host-socketcand") {
-            Ok(())
-        } else {
-            Err(format!(
-                "{} is too old for vcan-rs: it has no can-host-socketcand; install a newer qemu-system-e200",
-                qemu.display()
-            ))
-        }
-    }
-
-    pub fn qemu_object(name: &str) -> String {
-        format!("can-host-socketcand,id=canhost0,if={name},canbus=canbus0")
+    /// Opens an interface through the gateway.
+    pub fn open(name: &str) -> Result<Port, String> {
+        Port::open(GATEWAY, name).map_err(|e| {
+            format!(
+                "vcan-gateway at {GATEWAY} does not open {name} ({e}); \
+                 start it in Virtual CAN Manager (vcan-gui) under CAN tools, or run: vcan-gateway"
+            )
+        })
     }
 
     #[cfg(test)]

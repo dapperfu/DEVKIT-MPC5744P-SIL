@@ -42,14 +42,14 @@ pub struct Config {
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields, default)]
 pub struct Sim {
-    /// One ELF, or several: one board (window and QEMU) per ELF.
+    /// One ELF, or several: one board (window and simulation) per ELF.
     #[serde(deserialize_with = "one_or_many")]
     pub elf: Vec<PathBuf>,
     /// "auto" (can0, else vcan0), "off", or an interface name.
     pub can: String,
-    /// QEMU gdbstub TCP port; each further board gets the next port.
+    /// GDB server port on 127.0.0.1; each further board gets the next port.
     pub gdb: Option<u16>,
-    /// Start QEMU when the window opens.
+    /// Start the simulation when the window opens.
     pub start: bool,
     /// Run speed as a multiple of real time (2.0 = twice as fast).
     pub speed: f64,
@@ -62,11 +62,9 @@ pub struct Sim {
     pub exit: bool,
     /// A DBC to load into the CAN view.
     pub dbc: Option<PathBuf>,
-    /// Existing SIL server, a Unix socket or tcp:HOST:PORT. When set, the GUI
-    /// does not start QEMU.
+    /// A running `e200-sim serve`, a Unix socket or tcp:HOST:PORT. When set,
+    /// the GUI controls that simulation instead of starting its own.
     pub attach: Option<Endpoint>,
-    /// QMP server of the machine named by `attach`, in the same form.
-    pub qmp: Option<Endpoint>,
 }
 
 impl Default for Sim {
@@ -82,7 +80,6 @@ impl Default for Sim {
             exit: false,
             dbc: None,
             attach: None,
-            qmp: None,
         }
     }
 }
@@ -243,10 +240,8 @@ impl Config {
         };
         self.sim.elf.iter_mut().for_each(fix);
         self.sim.dbc.iter_mut().for_each(fix);
-        for e in self.sim.attach.iter_mut().chain(&mut self.sim.qmp) {
-            if let Endpoint::Unix(p) = e {
-                fix(p);
-            }
+        if let Some(Endpoint::Unix(p)) = &mut self.sim.attach {
+            fix(p);
         }
         self.calibration.a2l.iter_mut().for_each(fix);
         if let Some(r) = &mut self.record {
@@ -277,8 +272,8 @@ impl Config {
         if !(self.sim.speed > 0.0) {
             return Err("[sim] speed must be above 0".into());
         }
-        if self.sim.attach.is_some() && self.sim.qmp.is_none() {
-            return Err("[sim] attach needs [sim] qmp".into());
+        if self.sim.attach.is_some() && self.sim.gdb.is_some() {
+            return Err("[sim] gdb does not work with [sim] attach".into());
         }
         Ok(())
     }
@@ -343,14 +338,12 @@ mod tests {
 
     /// Verifies: SRS106
     #[test]
-    fn attach_needs_qmp() {
-        let err = toml::from_str::<Config>("[sim]\nattach='/tmp/sil.sock'\n")
-            .unwrap()
-            .check()
-            .unwrap_err();
-        assert!(err.contains("qmp"));
-        let c: Config = toml::from_str("[sim]\nattach='/tmp/sil.sock'\nqmp='/tmp/qmp.sock'\n").unwrap();
+    fn attach_names_a_server() {
+        let c: Config = toml::from_str("[sim]\nattach='/tmp/sil.sock'\n").unwrap();
         c.check().unwrap();
         assert_eq!(c.sim.attach, Some(Endpoint::Unix("/tmp/sil.sock".into())));
+        let c: Config = toml::from_str("[sim]\nattach='tcp:127.0.0.1:5000'\ngdb=1234\n").unwrap();
+        assert_eq!(c.sim.attach, Some(Endpoint::Tcp("127.0.0.1:5000".into())));
+        assert!(c.check().unwrap_err().contains("gdb"));
     }
 }

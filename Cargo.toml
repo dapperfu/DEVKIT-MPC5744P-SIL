@@ -2,7 +2,7 @@
 name = "devkit-mpc5744p-sil"
 version = "0.1.0"
 edition = "2021"
-description = "DEVKIT-MPC5744P board view. D7 follows Hello_World_FreeRTOS under QEMU."
+description = "DEVKIT-MPC5744P board view. Runs the firmware on the e200-rs simulator."
 publish = false
 
 [dependencies]
@@ -16,3 +16,12 @@ toml = "0.9"
 tungstenite = "0.30"
 rfd = "0.15"
 hdf5-metno = { version = "0.15.5", features = ["static"] }
+
+# The simulator, from a checkout beside this one. Not a git dependency: cargo
+# would also fetch its submodules, which hold firmware and reference manuals.
+e200-debug = { path = "../e200-rs/crates/e200-debug" }
+sim-board = { path = "../e200-rs/crates/sim-board" }
+sim-kernel = { path = "../e200-rs/crates/sim-kernel" }
+sim-mcu = { path = "../e200-rs/crates/sim-mcu" }
+sim-native = { path = "../e200-rs/crates/sim-native" }
+sim-nets = { path = "../e200-rs/crates/sim-nets" }

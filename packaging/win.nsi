@@ -1,7 +1,7 @@
 ; Self-extracting installer, built by packaging/win.sh (`make win`), which
 ; defines VERSION, BIN_DIR, ROOT and OUT.
 ;
-; The target is the e200 toolchain's own folder, beside qemu-system-e200 and the
+; The target is the e200 toolchain's own folder, beside the
 ; vcan-rs programs. The uninstaller names each file it removes: neither part may
 ; ever delete a folder with something else in it.
 ;

@@ -1,7 +1,6 @@
 //! `--serve ADDR`: run the SIL headless and bridge it to browsers over WebSocket.
 //!
-//! The bridge keeps the harness lockstep (HELLO, SYNC/CONTINUE, real-time pacing)
-//! on this host, so the browser only sees board state and sends inputs.
+//! The simulation and its real-time pacing stay on this host, so the browser only sees board state and sends inputs.
 //!
 //! Server → browser, about 30 times a second:
 //!   {"red":b,"green":b,"blue":b,"t":ns,"status":s,"running":b,"sw":[b,b],"rv1":n,"can":[new lines]}
@@ -18,10 +17,18 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tungstenite::{Message, WebSocket};
 
-use crate::{CanBind, Session};
+use crate::{CanBind, Session, Setup};
 
 pub fn serve(addr: &str, elf: PathBuf, can: CanBind) -> std::io::Result<()> {
-    let session = Arc::new(Session::start(elf, can, None, None, None));
+    let session = Arc::new(Session::start(Setup {
+        elf,
+        can,
+        gdb: None,
+        snoop: None,
+        attach: None,
+        // Where the slider of the page starts.
+        rv1: 2048,
+    }));
     let listener = TcpListener::bind(addr)?;
     eprintln!("SIL bridge listening on ws://{}", listener.local_addr()?);
     for stream in listener.incoming() {

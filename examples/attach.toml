@@ -1,9 +1,10 @@
-# Attach to a machine a test already started. The GUI does not spawn QEMU.
+# Control a simulation that already runs, such as one that a test started:
+#   e200-sim serve Hello_World_FreeRTOS.elf --board DEVKIT-MPC5744P --unix /tmp/sil.sock
 #   devkit-mpc5744p-sil examples/attach.toml
+# e200-sim comes from ../e200-rs: cargo build --release -p e200-cli
 
 [sim]
-elf = "../../qemu-eabivle-sil/third-party/DEVKIT-MPC5744P-Examples/examples/basics/Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf"
-# Unix sockets, or "tcp:HOST:PORT" (the only form on Windows).
+# For the window title and the A2L; the server has loaded its own program.
+elf = "../Hello_World_FreeRTOS/Hello_World_FreeRTOS.elf"
+# A Unix socket, or "tcp:HOST:PORT" (the only form on Windows).
 attach = "/tmp/sil.sock"
-qmp = "/tmp/qmp.sock"
-can = "off"

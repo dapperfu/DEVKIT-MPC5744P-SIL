@@ -31,7 +31,7 @@
 <main>
   <h1>DEVKIT-MPC5744P SIL</h1>
   <p class="lede">A desktop board view for the NXP DEVKIT-MPC5744P. Load the same <code>.elf</code> you would flash, run it on an
-  emulated e200z4 core under QEMU, and watch the RGB LED, poke the pot and buttons, and exchange CAN frames with
+  simulated e200z4 core of <a href="https://github.com/dapperfu/e200-rs">e200-rs</a>, and watch the RGB LED, poke the pot and buttons, and exchange CAN frames with
   your host — before the board ever leaves its box.</p>
 
 <!-- Sister projects: keep in step across all three repositories. -->
@@ -49,8 +49,8 @@
 <section class="sisters" id="sister-projects">
 <h2>Part of the MPC5744P simulation stack</h2>
 <p class="sub">Three repositories run one unmodified firmware ELF on a desktop. This page covers <strong>DEVKIT-MPC5744P-SIL</strong>. The other two are linked below.</p>
-<div class="grid"><div class="card2"><div class="role">The emulator (the driver)</div><a href="https://dapperfu.github.io/qemu-powerpc-e200-eabi/">qemu-powerpc-e200-eabi</a><p style="margin:6px 0">A QEMU fork that models the e200z4 core, VLE and the MPC5744P / DEVKIT board, and maps its FlexCAN controllers straight onto Linux SocketCAN.</p><small><a href="https://github.com/dapperfu/qemu-powerpc-e200-eabi">source</a> · <a href="https://dapperfu.github.io/qemu-powerpc-e200-eabi/">docs</a></small></div><div class="card2"><div class="role">The SIL harness</div><a href="https://dapperfu.github.io/qemu-eabivle-sil/">qemu-eabivle-sil</a><p style="margin:6px 0">An abstract HIL in software: it tests CAN, ADC, GPIO, PIT, PWM, UART/LIN and more through the board's pins, and benchmarks the emulator by running all of the Examples.</p><small><a href="https://github.com/dapperfu/qemu-eabivle-sil">source</a> · <a href="https://dapperfu.github.io/qemu-eabivle-sil/">docs</a></small></div><div class="card2 here"><div class="role">The board GUI · you are here</div><a href="https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/">DEVKIT-MPC5744P-SIL</a><p style="margin:6px 0">A Rust desktop view of the DEVKIT with a pot slider, two user buttons and three LEDs, plus FlexCAN bridged to SocketCAN with a candump-style frame list.</p><small><a href="https://github.com/dapperfu/DEVKIT-MPC5744P-SIL">source</a> · <a href="https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/">docs</a></small></div></div>
-<p class="flow">firmware.elf → qemu-powerpc-e200-eabi (CPU + board) ⇄ sil=&lt;socket&gt; ⇄ qemu-eabivle-sil (tests, benchmarks) / DEVKIT-MPC5744P-SIL (GUI) · canbus0 ⇄ SocketCAN (can0 / vcan0)</p>
+<div class="grid"><div class="card2"><div class="role">The simulator (the driver)</div><a href="https://github.com/dapperfu/e200-rs">e200-rs</a><p style="margin:6px 0">A simulator of the MPC5744P and its DEVKIT board in Rust, built into this program. It joins its CAN bus to Linux SocketCAN.</p><small><a href="https://github.com/dapperfu/e200-rs">github</a></small></div><div class="card2"><div class="role">The SIL harness</div><a href="https://dapperfu.github.io/qemu-eabivle-sil/">qemu-eabivle-sil</a><p style="margin:6px 0">An abstract HIL in software: it tests CAN, ADC, GPIO, PIT, PWM, UART/LIN and more through the board's pins, and benchmarks the emulator by running all of the Examples.</p><small><a href="https://github.com/dapperfu/qemu-eabivle-sil">source</a> · <a href="https://dapperfu.github.io/qemu-eabivle-sil/">docs</a></small></div><div class="card2 here"><div class="role">The board GUI · you are here</div><a href="https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/">DEVKIT-MPC5744P-SIL</a><p style="margin:6px 0">A Rust desktop view of the DEVKIT with a pot slider, two user buttons and three LEDs, plus FlexCAN bridged to SocketCAN with a candump-style frame list.</p><small><a href="https://github.com/dapperfu/DEVKIT-MPC5744P-SIL">source</a> · <a href="https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/">docs</a></small></div></div>
+<p class="flow">firmware.elf → e200-rs (chip + board) in DEVKIT-MPC5744P-SIL (GUI) · CAN0 ⇄ SocketCAN (can0 / vcan0)</p>
 </section>
 
   <figure>
@@ -115,22 +115,21 @@ cansend vcan0 123#0102030405060708</code></pre></li>
   </figure>
 
   <h2>Install</h2>
-  <p>Requires Rust and the e200 QEMU fork at <code>/opt/e200-toolchain/bin/qemu-system-ppc</code> (machine <code>devkit-mpc5744p</code>, core e200z4251n3).</p>
+  <p>Requires Rust and a checkout of <a href="https://github.com/dapperfu/e200-rs">e200-rs</a> beside this repository. The simulator is built into the program.</p>
 <pre><code>make install          # builds and installs to ~/.local/bin
 devkit-mpc5744p-sil [CONFIG.toml]</code></pre>
   <p><code>[sim] can = "auto"</code> (the default) binds <code>can0</code> if present, else <code>vcan0</code>; <code>off</code> runs without a bus.</p>
 
   <h2>Run it from the web</h2>
-  <p>The board view also runs in the browser. QEMU still runs on a host, under the bridge:</p>
+  <p>The board view also runs in the browser. The simulation still runs on a host, under the bridge:</p>
   <pre><code>devkit-mpc5744p-sil examples/serve.toml</code></pre>
   <p>Then open <a href="sil/">the web SIL</a>. It connects to <code>ws://localhost:8765</code>;
   add <code>?bridge=ws://HOST:PORT</code> to use another host.</p>
 
   <h2>How it works</h2>
-  <p>QEMU runs the core with <code>-icount</code> for deterministic instruction timing and talks to the view over a
-  <code>sil=</code> chardev using a JSON-lines harness protocol (v2). The view answers each <code>SYNC</code> once wall time has caught up,
-  paints <code>OBSERVE</code> updates for the LED pins, and sends <code>DRIVE</code> messages for the pot and buttons. CAN uses QEMU's
-  <code>can-host-socketcan</code> backend, so any socketcan tool — including an XCP master — can join the bus.</p>
+  <p>e200-rs simulates the chip and the board inside the program, with repeatable instruction timing. The view advances it
+  1 ms at a time once wall time has caught up, then reads the LED pins and the CAN frames, and sets the pot and the buttons.
+  On Linux the simulated CAN bus is joined to SocketCAN, so any socketcan tool — including an XCP master — can join it.</p>
 </main>
 </body>
 </html>
