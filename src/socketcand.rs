@@ -167,4 +167,53 @@ mod tests {
         p.send(&f).unwrap();
         server.join().unwrap();
     }
+
+    /// The real vcan-gateway against the kernel's view of the same interface.
+    /// On Linux both show one `vcan` device, so each checks the other. Needs
+    /// a running vcand and vcan-gateway: cargo test -- --ignored gateway
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs vcan-gateway of vcan-rs on 127.0.0.1:29537"]
+    fn gateway_and_kernel_agree() {
+        use sim_native::can::{HostCan, SocketCan};
+        const GATEWAY: &str = "127.0.0.1:29537";
+        let interface = std::env::var("SIL_TEST_CAN").unwrap_or_else(|_| "vcan1".into());
+        let mut kernel = SocketCan::open(&interface, HostCan::VirtualOnly).unwrap();
+        let mut gateway = Port::open(GATEWAY, &interface).unwrap();
+        assert!(Port::open(GATEWAY, "nosuchcan").is_err());
+
+        // Other programs may use the interface too: look only at our identifiers.
+        fn next(port: &mut dyn CanPort, ids: &[u32]) -> CanFrame {
+            let start = Instant::now();
+            loop {
+                match port.receive().unwrap() {
+                    Some(f) if ids.contains(&f.id) => return f,
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(1)),
+                }
+                assert!(start.elapsed() < Duration::from_secs(3), "no frame");
+            }
+        }
+        let frame = |id: u32, extended, data: &[u8]| CanFrame {
+            id,
+            extended,
+            data: data.to_vec(),
+            ..parse("frame 0 0").unwrap()
+        };
+        let (std_id, ext_id) = (0x5A1, 0x1ABC_DEF0);
+        let mut frames = vec![frame(std_id, false, &[]), frame(ext_id, true, &[1, 2, 3, 4, 5, 6, 7, 8])];
+        frames.extend((0..200).map(|n| frame(std_id, false, &[n])));
+        let key = |f: &CanFrame| (f.id, f.extended, f.data.clone());
+        for f in &frames {
+            gateway.send(f).unwrap();
+            assert_eq!(key(&next(&mut kernel, &[std_id, ext_id])), key(f), "gateway to kernel");
+        }
+        // A burst the other way. Our own frames must not come back before it.
+        for f in &frames {
+            kernel.send(f).unwrap();
+        }
+        for f in &frames {
+            assert_eq!(key(&next(&mut gateway, &[std_id, ext_id])), key(f), "kernel to gateway");
+        }
+    }
 }
