@@ -131,6 +131,8 @@ how many seconds of samples are kept.
 - The program runs with the `instruction-timed` mode of e200-rs. Its times are repeatable, but
   they are not the times of the chip.
 - An access to a part of the chip without a model ends the simulation, and the status line names it.
+- Nothing is connected to the headers of the board. An ADC channel on an open pin reads 0, and the status
+  line says so once. A program that needs a test harness runs, but its measurements mean nothing.
 - How fast it runs depends on the firmware. A program that idles in a simple loop runs many times
   faster than real time, a busy one can be slower. The toolbar shows the measured speed.
 - `[sim] gdb` (or **GDB server** in the toolbar) opens a GDB server on 127.0.0.1. The target stops
