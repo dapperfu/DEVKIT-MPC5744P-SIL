@@ -112,6 +112,10 @@ pub const SOURCE: &str = "gui";
 pub const RV1_MICROVOLTS: i64 = 3_300_000;
 /// Full travel of RV1.
 pub const RV1_MAX: i64 = 4095;
+/// First addresses of ADC_0 to ADC_3, which e200-rs takes as the names of the
+/// modules. What it refuses in them does not end the run: the connectors of
+/// the board are open here, and a channel without a voltage would. It reads 0.
+const ADCS: [u32; 4] = [0xFBE0_0000, 0xFFE0_4000, 0xFBE0_8000, 0xFFE0_C000];
 /// CAN frames taken at once.
 const BATCH: usize = 16_384;
 /// Frames that e200-rs keeps until they are taken.
@@ -184,7 +188,7 @@ impl Chip {
             fidelity: Fidelity::InstructionTimed,
             // Strict mode refuses the memory writes of a debugger.
             strict: false,
-            allow_unmodeled: vec![],
+            allow_unmodeled: ADCS.map(|a| (a, a)).to_vec(),
             limits: Limits { captured_edges: KEEP, ..Limits::default() },
         })
         .map_err(|e| e.to_string())?;
@@ -240,7 +244,7 @@ impl Chip {
         Ok(b.frames)
     }
 
-    /// True once, when the program has used a part without a model.
+    /// True once, when an ADC has done what e200-rs has no result for.
     pub fn unmodeled(&mut self) -> bool {
         let first = !self.unmodeled_told && self.sim.flaws().contains(&Flaw::NoModel);
         self.unmodeled_told |= first;
@@ -248,7 +252,8 @@ impl Chip {
     }
 }
 
-pub const UNMODELED: &str = "the program uses a part of the chip that e200-rs does not model";
+/// Only the ADCs get this far, see `ADCS`.
+pub const UNMODELED: &str = "an ADC converts a channel with nothing connected, which reads 0, or uses a function without a model";
 
 /// A frame as a `candump -l` log line, `(1.234567) can0 123#1122`, stamped
 /// with virtual time.
@@ -341,6 +346,31 @@ mod tests {
         assert_eq!(input("part:SW1", 1), Some(("SW1", Drive::strong(true))));
         assert_eq!(input("part:SW2", 0), Some(("SW2", Drive::Released)));
         assert_eq!(input("net:PA0", 1), None);
+    }
+
+    /// The program converts RV1, on channel 6 of ADC_1. Here it converts
+    /// channel 0, which is PB13, an open pin of J4.
+    #[test]
+    fn an_open_adc_channel_does_not_end_the_run() {
+        // se_bseti r3, 25 or 31, then e_stw r3, NCMR0.
+        const CHANNEL_6: [u8; 6] = [0x65, 0x93, 0x54, 0x64, 0x40, 0xA4];
+        const CHANNEL_0: [u8; 6] = [0x65, 0xF3, 0x54, 0x64, 0x40, 0xA4];
+        let until = SimTime(200_000_000_000);
+        let mut elf = include_bytes!("../docs/wasm/programs/Buttons_Pot_CAN_MPC5744P.elf").to_vec();
+
+        let mut chip = Chip::new(&elf).unwrap();
+        chip.drive("part:RV1", 0).unwrap();
+        chip.run(until).unwrap();
+        assert!(!chip.unmodeled());
+
+        let found: Vec<usize> = (0..elf.len()).filter(|&i| elf[i..].starts_with(&CHANNEL_6)).collect();
+        let [at] = found[..] else { panic!("the program selects its channel at {found:?}") };
+        elf[at..at + 6].copy_from_slice(&CHANNEL_0);
+        let mut chip = Chip::new(&elf).unwrap();
+        chip.run(until).unwrap();
+        // The user is told, once.
+        assert!(chip.unmodeled());
+        assert!(!chip.unmodeled());
     }
 
     #[test]
