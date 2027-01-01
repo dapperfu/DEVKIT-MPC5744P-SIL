@@ -6,9 +6,10 @@ description = "DEVKIT-MPC5744P board view. Runs the firmware on the e200-rs simu
 publish = false
 
 [dependencies]
-eframe = "0.33"
-egui = "0.33"
-egui_extras = "0.33"
+# One version with xcp-client and periscope, which draw into this window.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
+egui = "0.38"
+egui_extras = "0.38"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
@@ -25,3 +26,12 @@ sim-kernel = { path = "../e200-rs/crates/sim-kernel" }
 sim-mcu = { path = "../e200-rs/crates/sim-mcu" }
 sim-native = { path = "../e200-rs/crates/sim-native" }
 sim-nets = { path = "../e200-rs/crates/sim-nets" }
+
+# The XCP pane, from a checkout beside the folder of this one.
+xcp-a2l = { path = "../../xcp-tools-rs/client/xcp-a2l" }
+xcp-proto = { path = "../../xcp-tools-rs/client/xcp-proto", default-features = false }
+xcp-client = { path = "../../xcp-tools-rs/client/xcp-client", default-features = false }
+
+# The Debugger pane. It runs LLDB from /opt/e200-toolchain, and only on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+periscope = { path = "../../lldb-gui-rs" }

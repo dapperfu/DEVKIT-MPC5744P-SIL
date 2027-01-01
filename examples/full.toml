@@ -24,12 +24,16 @@ res_id = 0x7E1        #             board -> master
 
 [plot]
 show = true
-window = 10.0         # seconds across the plot
+window = 1.0          # time scale: seconds of virtual time across the plot, up to 60
 signals = [
   { name = "RV1",      axis = "L1" },
   { name = "D7_red",   axis = "R1" },
   { name = "D7_green", axis = "R2" },
 ]
+
+[panes]                # debugging tools open at the start
+xcp = false           # xcp-client, on the simulated CAN bus
+debugger = false      # LLDB; Linux, needs LLVM in /opt/e200-toolchain
 
 # Images: [image] for one, [[image]] for several. time (s) or step (1 ms quanta).
 [[image]]

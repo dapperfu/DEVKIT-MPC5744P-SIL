@@ -9,6 +9,10 @@ use sim_mcu::control::{
 };
 use sim_nets::{Drive, Logic};
 
+/// Quarter turns clockwise of the photograph when the window opens: upright,
+/// with RV1 and D7 at the top.
+pub const START_ROTATION: u8 = 3;
+
 /// Center of D7 on the photograph, as a fraction of the image width and height.
 /// The RGB LED sits on the right half of the board, between the potentiometer
 /// and the user switches.

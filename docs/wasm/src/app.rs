@@ -107,7 +107,7 @@ impl Web {
             refused: None,
             texture: cc.egui_ctx.load_texture("board", color, egui::TextureOptions::LINEAR),
             d7,
-            rotation: 0,
+            rotation: chip::START_ROTATION,
             pressed: [None; 2],
             about: false,
             markdown: CommonMarkCache::default(),

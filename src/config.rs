@@ -32,6 +32,7 @@ pub struct Config {
     pub record: Option<Record>,
     pub calibration: Calibration,
     pub plot: Plot,
+    pub panes: Panes,
     #[serde(deserialize_with = "one_or_many")]
     pub image: Vec<Image>,
     #[serde(deserialize_with = "one_or_many")]
@@ -144,7 +145,7 @@ impl Default for Calibration {
 #[serde(deny_unknown_fields, default)]
 pub struct Plot {
     pub show: bool,
-    /// Seconds of virtual time across the plot.
+    /// Time scale: seconds of virtual time across the plot, and across that of the XCP pane.
     pub window: f64,
     pub signals: Vec<PlotSignal>,
 }
@@ -153,10 +154,18 @@ impl Default for Plot {
     fn default() -> Self {
         Self {
             show: true,
-            window: 10.0,
+            window: 1.0,
             signals: Vec::new(),
         }
     }
+}
+
+/// The debugging tools open at the start.
+#[derive(Deserialize, Default, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct Panes {
+    pub xcp: bool,
+    pub debugger: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -274,6 +283,12 @@ impl Config {
         }
         if self.sim.attach.is_some() && self.sim.gdb.is_some() {
             return Err("[sim] gdb does not work with [sim] attach".into());
+        }
+        if self.panes.debugger && !cfg!(target_os = "linux") {
+            return Err("[panes] debugger is only there on Linux".into());
+        }
+        if self.sim.attach.is_some() && self.panes.debugger {
+            return Err("[panes] debugger does not work with [sim] attach".into());
         }
         Ok(())
     }

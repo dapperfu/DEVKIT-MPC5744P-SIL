@@ -1,0 +1,19 @@
+# Everything in one window: the board, the XCP client on the simulated CAN bus,
+# and the source-level debugger. The board waits at reset for the debugger, so
+# breakpoints in the start-up code work.
+#   devkit-mpc5744p-sil examples/debug.toml
+
+[sim]
+elf = "../../qemu-eabivle-sil/third-party/DEVKIT-MPC5744P-Examples/examples/applications/FreeRTOS_XCP_MPC5744P/FreeRTOS_XCP_MPC5744P.elf"
+can = "off"           # the XCP pane needs no CAN interface of the host
+
+[panes]
+xcp = true
+debugger = true
+
+[plot]
+window = 1.0          # seconds across the plots
+signals = [
+  { name = "D7_red",   axis = "L1" },
+  { name = "D7_green", axis = "R1" },
+]

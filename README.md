@@ -53,27 +53,40 @@ after every change. The ELF file is the same for both. More in
 
 ```bash
 git clone https://github.com/dapperfu/e200-rs ../e200-rs
+git clone -b web-client https://github.com/dapperfu/xcp-tools-rs ../../xcp-tools-rs
+git clone https://github.com/dapperfu/llvm-gui-rs ../../lldb-gui-rs
 make install
 ```
 
 `make deb` packs the program for Ubuntu, in `build/deb`.
 
-The build takes e200-rs from the folder beside this one. Its submodules are not needed.
-Nothing else has to be installed to run the program: QEMU is no longer used.
+The build takes e200-rs from the folder beside this one, and the two debugging tools from beside the
+folder of this one. `ci/get-deps.sh` clones all three. Their submodules are not needed.
+To run the program nothing else has to be installed, except LLVM for the Debugger pane. QEMU is no
+longer used.
+
+## Choosing a program
+
+**Select ELF…**, in the toolbar and in the **File** menu, loads a program and what is in the same folder:
+
+- the `.a2l` named like the ELF, or the only one there,
+- every `.dbc`,
+- the source files, there and in the folders below, for the Debugger pane.
 
 ## Configuration
 
 There are no command-line options: everything goes in one TOML file, the only
 argument (with none, the Hello World demo runs). [examples/](examples) has
 `full.toml` (every key, with its default), `screenshot.toml`, `video.toml`,
-`record.toml`, `calibration.toml`, `two_boards.toml` and `serve.toml`.
+`record.toml`, `calibration.toml`, `debug.toml`, `two_boards.toml` and `serve.toml`.
 
 | Table | What it sets |
 |---|---|
 | `[sim]` | `elf` (one, or a list: one board per ELF), `can`, `gdb`, `attach`, `start`, `speed`, `max`, `stop_at`, `exit`, `dbc` |
 | `[record]` | `file` (no extension), `formats = ["mf4", "h5"]`, `calibrations` |
 | `[calibration]` | `a2l` (default: the ELF's `.a2l`), XCP `cmd_id` / `res_id` (0x7E0 / 0x7E1) |
-| `[plot]` | `show`, `window` (s), `signals = [{ name = "RV1", axis = "L1" }, ...]` |
+| `[plot]` | `show`, `window` (time scale in s, default 1), `signals = [{ name = "RV1", axis = "L1" }, ...]` |
+| `[panes]` | `xcp`, `debugger`: the [debugging panes](#debugging-in-one-window) open at the start |
 | `[image]` / `[[image]]` | `file` (.png/.jpg), `time` (s) or `step` (1 ms quanta) |
 | `[video]` / `[[video]]` | `file` (.webm VP9 / .mp4 H.264), `start`, `stop` (s), `fps`, `scaled` |
 | `[serve]` | `addr`: no window, WebSocket bridge for other programs |
@@ -82,6 +95,28 @@ Captures land exactly on time: the harness holds at the step an image or
 video frame is due until the window has captured it. A `scaled` video takes
 frames on virtual time, so it plays at 1x whatever speed the run had; an
 unscaled one follows the wall clock. Videos need `ffmpeg` (`FFMPEG` overrides it).
+
+## Debugging in one window
+
+**📈 XCP** and **🐞 Debugger** in the toolbar open two tools beside the board. Use one or both.
+
+**XCP** is [xcp-client](https://github.com/dapperfu/xcp-tools-rs). It connects by itself, straight to the
+simulated CAN bus, so it needs no `vcan0`. The variables come from the ELF's `.a2l` or, without one,
+from the debug information in the ELF. Its time axis is the virtual time of the board.
+
+**Debugger** is [Periscope](https://github.com/dapperfu/llvm-gui-rs) (lldb-gui-rs): source, breakpoints,
+stepping, registers, memory, locals and call stack, on LLDB. It attaches by itself, through a port of
+its own; **GDB server** stays free for another debugger, but only one can be attached at a time.
+
+- It needs Linux, `python3`, and LLVM with LLDB for the e200 in `/opt/e200-toolchain`, which is
+  installed separately. Without it, the pane says so and everything else works.
+- **⟲ Reset** starts the program again and holds it at reset until the debugger is attached.
+- Breakpoints are saved in `.periscope.toml` beside the ELF.
+- While the debugger holds the program, virtual time stands still. XCP stays connected and waits.
+
+**Time scale** is a duration, 1 s unless changed, and the same for both plots. They scroll with virtual
+time: while you step, the last second of the program stays in view. **History** in the XCP pane is
+how many seconds of samples are kept.
 
 ## Simulator
 
@@ -134,7 +169,7 @@ Only classical data frames pass, no remote or CAN FD frames.
 
 Top row runs the simulation: Run/Stop/Step, **Speed** (a multiple of real
 time) with **max**, the measured speed-up, virtual time, Power on/off.
-Bottom row gets data out and sets connections: Screenshot (PNG), Video
+Bottom row [chooses the program](#choosing-a-program), gets data out and sets connections: Screenshot (PNG), Video
 (WebM, with **scaled**), Record/Save, GDB server, CAN bus.
 
 ## Plot
@@ -142,7 +177,7 @@ Bottom row gets data out and sets connections: Screenshot (PNG), Video
 The right-hand panel lists the channels (board signals, and calibrations as
 they are seen) in a table. Its first four columns, L1 L2 R1 R2, put the
 channel on the Left1, Left2, Right1 or Right2 Y axis. Each axis scales itself
-and is drawn only if it has a channel.
+and is drawn only if it has a channel. **Time scale** is the time across the plot, up to the 60 s that are kept.
 
 ## Recording signals and calibrations
 
@@ -173,7 +208,7 @@ The [pages workflow](.github/workflows/pages.yml) builds and publishes it, so it
   [docs/wasm/about.md](docs/wasm/about.md)). **Load file…**, or dropping a file on the page, runs
   your own; the file stays in the browser.
 - **Controls**: Run/Stop/Step/Reset, Speed, RV1, SW1 and SW2. D7 and the LEDs on J1 are shown.
-  **Rotate** turns the board 90° clockwise.
+  The board starts upright, with RV1 and D7 at the top; **Rotate** turns it 90° clockwise.
   The SW1 and SW2 toggles stay on; the buttons on the photograph are on only while you press them.
 - **vcan0**: a CAN bus that exists only in the page, not a SocketCAN interface. It lists the frames
   of the board, and the page sends its own, once or repeatedly, in the notation of `cansend`

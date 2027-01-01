@@ -28,6 +28,7 @@ pub fn serve(addr: &str, elf: PathBuf, can: CanBind) -> std::io::Result<()> {
         attach: None,
         // Where the slider of the page starts.
         rv1: 2048,
+        debugger: None,
     }));
     let listener = TcpListener::bind(addr)?;
     eprintln!("SIL bridge listening on ws://{}", listener.local_addr()?);

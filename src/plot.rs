@@ -168,11 +168,16 @@ impl Plot {
         use egui_extras::{Column, TableBuilder};
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
         let values: Vec<Option<f64>> = self.chans.iter().map(|c| self.latest(c, hist, cal)).collect();
+        // In a narrow panel the plot still gets the larger part, and a unit
+        // is cut off instead of wrapped after each letter.
+        let height = (ui.available_height() * 0.4).clamp(3.0 * row_h, 220.0);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         TableBuilder::new(ui)
             .id_salt("plot-chans")
             .striped(true)
             .auto_shrink([false, true])
-            .max_scroll_height(220.0)
+            .min_scrolled_height(0.0)
+            .max_scroll_height(height)
             .columns(Column::exact(24.0), 4)
             .column(Column::auto().at_least(120.0).resizable(true))
             .column(Column::auto().at_least(70.0))

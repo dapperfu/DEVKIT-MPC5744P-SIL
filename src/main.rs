@@ -2,13 +2,15 @@
 //! process (machine.rs).
 
 use std::collections::VecDeque;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-
+mod bus;
 mod capture;
 mod chip;
 mod config;
@@ -16,7 +18,9 @@ mod dbc;
 mod hostcan;
 mod link;
 mod machine;
+mod panes;
 mod plot;
+mod project;
 mod record;
 mod serve;
 #[cfg(any(windows, test))]
@@ -39,8 +43,8 @@ const CAN_LINES: usize = 5000;
 /// samples it only there.
 const QUANTUM: u64 = 1_000_000;
 
-/// Samples kept for the plot: 60 s at one per 1 ms SYNC.
-const HIST: usize = 60_000;
+/// Seconds of samples kept for the plot, and so the longest time scale.
+const HIST_S: f64 = 60.0;
 
 /// Where the board's CAN bus is bridged on the host (see hostcan.rs).
 /// `candump <iface>`, or `vcanctl dump <iface>` on Windows, then sees the
@@ -98,7 +102,7 @@ struct Board {
     rv1: u16,
     /// Samples taken at each SYNC while recording.
     rec: Option<Recording>,
-    /// The last HIST samples, for the plot.
+    /// The samples of the last HIST_S seconds, for the plot.
     hist: VecDeque<Sample>,
     /// Calibration reads and changes seen this session.
     cal: Vec<CalEvent>,
@@ -112,6 +116,8 @@ struct Ctrl {
     cv: Condvar,
     /// Inputs set in the window and not yet given to the board.
     drives: Mutex<Vec<(String, u32)>>,
+    /// A port that the Debugger pane has opened for the simulation.
+    debug_on: Mutex<Option<TcpListener>>,
 }
 
 struct CtrlState {
@@ -127,6 +133,9 @@ struct CtrlState {
     /// Hold at the first SYNC at or after this virtual time (ns) until the
     /// window has captured it.
     hold_at: Option<u64>,
+    /// Hold until the Debugger pane is attached, so that breakpoints in the
+    /// start-up code work.
+    debug_wait: bool,
 }
 
 impl Ctrl {
@@ -140,9 +149,11 @@ impl Ctrl {
                 max: false,
                 pace_gen: 0,
                 hold_at: None,
+                debug_wait: false,
             }),
             cv: Condvar::new(),
             drives: Mutex::new(Vec::new()),
+            debug_on: Mutex::new(None),
         }
     }
 
@@ -184,7 +195,7 @@ impl Ctrl {
             if state.quit {
                 return Turn::Quit;
             }
-            let held = state.hold_at.is_some_and(|h| t >= h);
+            let held = state.debug_wait || state.hold_at.is_some_and(|h| t >= h);
             if !held && state.running {
                 return Turn::Go;
             }
@@ -337,6 +348,8 @@ fn main() -> eframe::Result {
 struct Session {
     board: Arc<Mutex<Board>>,
     ctrl: Arc<Ctrl>,
+    /// The XCP pane's way onto the CAN bus.
+    bus: Arc<bus::Bus>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -350,10 +363,12 @@ struct Setup {
     attach: Option<Endpoint>,
     /// Where RV1 stands at the start.
     rv1: u16,
+    /// The port of the Debugger pane: wait at reset until it is attached.
+    debugger: Option<TcpListener>,
 }
 
 impl Session {
-    fn start(setup: Setup) -> Self {
+    fn start(mut setup: Setup) -> Self {
         let status = match &setup.attach {
             Some(at) => format!("attaching to {at}"),
             None => format!("starting {}", setup.elf.display()),
@@ -365,9 +380,17 @@ impl Session {
         }));
         let ctrl = Arc::new(Ctrl::new());
         ctrl.drive("part:RV1", u32::from(setup.rv1));
-        let (b, c) = (Arc::clone(&board), Arc::clone(&ctrl));
-        let thread = Some(thread::spawn(move || simulate(b, c, setup)));
-        Self { board, ctrl, thread }
+        if let Some(port) = setup.debugger.take() {
+            ctrl.update(|s| s.debug_wait = true);
+            *ctrl.debug_on.lock().expect("debug lock") = Some(port);
+        }
+        let bus = Arc::new(bus::Bus::default());
+        let (b, c, x) = (Arc::clone(&board), Arc::clone(&ctrl), Arc::clone(&bus));
+        let thread = Some(thread::spawn(move || {
+            simulate(b, c, &x, setup);
+            x.close();
+        }));
+        Self { board, ctrl, bus, thread }
     }
 
     /// A session with nothing behind it, for a window opened with the
@@ -379,7 +402,9 @@ impl Session {
             status: "simulation stopped".into(),
             ..Default::default()
         }));
-        Self { board, ctrl, thread: None }
+        let bus = Arc::new(bus::Bus::default());
+        bus.close();
+        Self { board, ctrl, bus, thread: None }
     }
 
     /// Ends the simulation and waits for it, so that its GDB port and CAN
@@ -390,6 +415,22 @@ impl Session {
             let _ = t.join();
         }
     }
+}
+
+/// An open dialog that starts in `dir`.
+fn dialog(title: &str, dir: Option<&Path>) -> rfd::FileDialog {
+    let d = rfd::FileDialog::new().set_title(title);
+    match dir {
+        Some(dir) => d.set_directory(dir),
+        None => d,
+    }
+}
+
+fn read_dbc(path: &Path) -> Result<dbc::Dbc, String> {
+    std::fs::read(path)
+        .map_err(|e| e.to_string())
+        .and_then(|b| dbc::Dbc::parse(&String::from_utf8_lossy(&b)))
+        .map_err(|e| format!("DBC {}: {e}", path.display()))
 }
 
 /// A video being captured: from the config, or started from the toolbar.
@@ -415,7 +456,7 @@ impl Clip {
     }
 }
 
-/// What a screenshot was taken for, carried through egui's screenshot event.
+/// What a screenshot is taken for.
 enum Shot {
     /// Scheduled images and video frames, at this virtual time.
     Sync(u64),
@@ -429,6 +470,8 @@ struct View {
     sent_pot: Option<u32>,
     switches: [bool; 2],
     elf: PathBuf,
+    /// What could not be loaded, until it is closed.
+    notice: Option<String>,
     can_bind: CanBind,
     /// Text of the custom interface field in Settings.
     can_custom: String,
@@ -478,16 +521,65 @@ struct View {
     finishing: Vec<thread::JoinHandle<()>>,
     plot: plot::Plot,
     show_plot: bool,
+    panes: panes::Panes,
+    /// Screenshots that have been taken, and where egui delivers them.
+    taken: Receiver<(Shot, Arc<egui::ColorImage>)>,
+    deliver: Sender<(Shot, Arc<egui::ColorImage>)>,
 }
 
 impl View {
-    /// The .a2l files next to this window's ELF and its peers, in order.
+    /// The A2L files of this window's ELF and its peers, in order.
     fn a2l_files(&self) -> Vec<PathBuf> {
-        std::iter::once(&self.elf)
-            .chain(&self.peers)
-            .map(|e| e.with_extension("a2l"))
-            .filter(|a| a.is_file())
-            .collect()
+        let peers = self.peers.iter().map(|e| e.with_extension("a2l")).filter(|a| a.is_file());
+        self.a2l().into_iter().chain(peers).collect()
+    }
+
+    /// The A2L of this board's program, if there is one.
+    fn a2l(&self) -> Option<PathBuf> {
+        let path = self.cal_cfg.a2l.clone().unwrap_or_else(|| self.elf.with_extension("a2l"));
+        path.is_file().then_some(path)
+    }
+
+    /// The tools need the room that the floating CAN view covers. The View
+    /// menu brings it back.
+    fn make_room(&mut self) {
+        if self.can_popped && !self.panes.any() {
+            self.show_can = false;
+        }
+    }
+
+    fn open_xcp(&mut self) {
+        self.make_room();
+        let a2l = self.a2l();
+        let ids = (self.cal_cfg.cmd_id, self.cal_cfg.res_id);
+        self.panes.open_xcp(&self.session.bus, &self.elf, a2l.as_deref(), ids);
+    }
+
+    /// Attaches the Debugger pane to the simulation as it is.
+    fn open_debugger(&mut self) {
+        self.make_room();
+        match self.panes.open_debugger(&self.elf) {
+            Ok(port) => *self.session.ctrl.debug_on.lock().expect("debug lock") = Some(port),
+            Err(e) => set_status(&self.session.board, e),
+        }
+    }
+
+    /// The switches of the two panes.
+    fn pane_switches(&mut self, ui: &mut egui::Ui) {
+        let mut xcp = self.panes.xcp_open();
+        let about = "Measure and calibrate the program over the simulated CAN bus";
+        if ui.toggle_value(&mut xcp, "📈 XCP").on_hover_text(about).changed() {
+            if xcp { self.open_xcp() } else { self.panes.close_xcp() }
+        }
+        let mut debugger = self.panes.debugger_open();
+        let can = panes::DEBUGGER && self.attach.is_none();
+        let about = "Source-level debugger (LLDB) on the simulated processor";
+        let switch = ui.add_enabled(can, egui::Button::selectable(debugger, "🐞 Debugger"));
+        let switch = switch.on_hover_text(about).on_disabled_hover_text("Needs Linux, and a simulation that this program runs");
+        if switch.clicked() {
+            debugger = !debugger;
+            if debugger { self.open_debugger() } else { self.panes.close_debugger() }
+        }
     }
 
     /// Start xcp-client with one server connection per A2L.
@@ -522,6 +614,7 @@ impl View {
     }
 
     fn start_session(&mut self) {
+        let debugger = self.panes.debugger_restart(&self.elf);
         self.session = Session::start(Setup {
             elf: self.elf.clone(),
             can: self.can_bind.clone(),
@@ -529,7 +622,10 @@ impl View {
             snoop: self.snoop(),
             attach: self.attach.clone(),
             rv1: self.pot as u16,
+            debugger,
         });
+        let a2l = self.a2l();
+        self.panes.xcp_restart(&self.session.bus, &self.elf, a2l.as_deref());
         self.push_pace();
         self.hold = None;
     }
@@ -543,6 +639,59 @@ impl View {
         self.switches = [false; 2];
         if self.record.is_some() {
             self.start_recording();
+        }
+    }
+
+    /// Loads a program, with the A2L and DBC files in its folder.
+    fn select_elf(&mut self, elf: PathBuf) {
+        if !is_elf(&elf) {
+            self.notice = Some(format!("{}: not an ELF file", elf.display()));
+            return;
+        }
+        self.notice = None;
+        self.cal_cfg.a2l = project::a2l(&elf);
+        // The signals of another program would be wrong for this one.
+        self.decoder = None;
+        self.load_dbc(&project::dbcs(&elf));
+        self.load(elf);
+    }
+
+    /// Takes the messages of all these files. One that cannot be read is named.
+    fn load_dbc(&mut self, paths: &[PathBuf]) {
+        let (mut all, mut names) = (dbc::Dbc::default(), Vec::new());
+        for p in paths {
+            match read_dbc(p) {
+                Ok(d) => {
+                    all.messages.extend(d.messages);
+                    names.push(p.file_name().unwrap_or_default().to_string_lossy());
+                }
+                Err(e) => self.notify(e),
+            }
+        }
+        if !names.is_empty() {
+            self.decoder = Some(dbc::Decoder::new(all, names.join(", ")));
+        }
+    }
+
+    fn notify(&mut self, text: String) {
+        self.notice = Some(match self.notice.take() {
+            Some(n) => format!("{n}\n{text}"),
+            None => text,
+        });
+    }
+
+    /// Chooses the program, for the menu and the toolbar.
+    fn select_button(&mut self, ui: &mut egui::Ui) {
+        let about = "Load a program, with the A2L, DBC and source files in its folder";
+        if ui.button("Select ELF…").on_hover_text(about).clicked() {
+            ui.close();
+            let picked = dialog("Select ELF", self.elf.parent())
+                .add_filter("ELF", &["elf", "ELF"])
+                .add_filter("All files", &["*"])
+                .pick_file();
+            if let Some(p) = picked {
+                self.select_elf(p);
+            }
         }
     }
 
@@ -717,32 +866,29 @@ impl View {
         }
     }
 
-    /// Before drawing: takes delivered screenshots and moves the hold on.
-    fn capture_begin(&mut self, ctx: &egui::Context, t: u64) {
-        let shots: Vec<(egui::UserData, Arc<egui::ColorImage>)> = ctx.input(|i| {
-            i.raw
-                .events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::Screenshot { user_data, image, .. } => Some((user_data.clone(), Arc::clone(image))),
-                    _ => None,
-                })
-                .collect()
+    /// Asks for a picture of this frame; `capture_begin` gets it.
+    fn shoot(&self, ctx: &egui::Context, shot: Shot) {
+        let deliver = self.deliver.clone();
+        ctx.request_screenshot(move |img| {
+            let _ = deliver.send((shot, img));
         });
-        for (data, img) in shots {
-            match data.data.as_ref().and_then(|d| d.downcast_ref::<Shot>()) {
-                Some(Shot::Sync(t)) => {
+    }
+
+    /// Before drawing: takes delivered screenshots and moves the hold on.
+    fn capture_begin(&mut self, t: u64) {
+        while let Ok((shot, img)) = self.taken.try_recv() {
+            match shot {
+                Shot::Sync(t) => {
                     self.in_flight = false;
-                    self.on_frame(*t, &img);
+                    self.on_frame(t, &img);
                 }
-                Some(Shot::Manual(path)) => {
-                    let status = match capture::save_image(&img, path) {
+                Shot::Manual(path) => {
+                    let status = match capture::save_image(&img, &path) {
                         Ok(()) => format!("saved {}", path.display()),
                         Err(e) => e,
                     };
                     set_status(&self.session.board, status);
                 }
-                None => {}
             }
         }
         // Unscaled videos past their end get no more frames.
@@ -773,7 +919,7 @@ impl View {
         let wall = self.clips.iter().any(|c| !c.done && !c.scaled && t >= c.start && t < c.stop);
         if alive && !self.in_flight && (held || wall) {
             self.in_flight = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(Shot::Sync(t))));
+            self.shoot(ctx, Shot::Sync(t));
         }
         let pending = !self.shots.is_empty() || self.clips.iter().any(|c| !c.done);
         let at_end = self.stop_at.is_none() || self.stopped_at_end;
@@ -784,8 +930,8 @@ impl View {
     }
 
     /// RV1 and the user switches SW1/SW2, driven through the harness.
-    fn input_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("inputs").show(ctx, |ui| {
+    fn input_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("inputs").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("RV1");
                 ui.add(egui::Slider::new(&mut self.pot, 0..=4095).text("travel"));
@@ -811,24 +957,12 @@ impl View {
         }
     }
 
-    fn menu_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("menu").show(ctx, |ui| {
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
-                    if ui.button("Load ELF…").clicked() {
-                        ui.close();
-                        let start = self.elf.parent().map(Path::to_path_buf);
-                        let mut dialog = rfd::FileDialog::new()
-                            .set_title("Load ELF")
-                            .add_filter("ELF", &["elf"])
-                            .add_filter("All files", &["*"]);
-                        if let Some(dir) = start {
-                            dialog = dialog.set_directory(dir);
-                        }
-                        if let Some(path) = dialog.pick_file() {
-                            self.load(path);
-                        }
-                    }
+                    self.select_button(ui);
                     if ui.button("Reload").clicked() {
                         ui.close();
                         self.load(self.elf.clone());
@@ -923,6 +1057,8 @@ impl View {
                     }
                 });
                 ui.menu_button("View", |ui| {
+                    self.pane_switches(ui);
+                    ui.separator();
                     ui.checkbox(&mut self.show_plot, "Plot");
                     ui.checkbox(&mut self.show_can, "CAN Frames");
                     ui.add_enabled(
@@ -941,11 +1077,12 @@ impl View {
     /// Two rows. Top: running the simulation (run control, speed, time,
     /// start and stop). Bottom: getting data out (screenshot, video, recording) and
     /// the connections (GDB, CAN).
-    fn tool_bar(&mut self, ctx: &egui::Context, t: u64, speedup: f64) {
-        egui::TopBottomPanel::top("tools").show(ctx, |ui| {
+    fn tool_bar(&mut self, ui: &mut egui::Ui, t: u64, speedup: f64) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("tools").show(ui, |ui| {
             let running = self.session.ctrl.running();
             let alive = !self.session.ctrl.quitting();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(!running, egui::Button::new("▶ Run")).clicked() {
                     self.run();
                 }
@@ -986,6 +1123,13 @@ impl View {
                 ui.separator();
                 ui.monospace(format!("t = {:>10.3} s", t as f64 / 1e9));
                 ui.separator();
+                if ui
+                    .button("⟲ Reset")
+                    .on_hover_text("Load the ELF again and start it. With the Debugger pane open it waits for the debugger")
+                    .clicked()
+                {
+                    self.load(self.elf.clone());
+                }
                 if alive {
                     if ui.button("⏏ Power off").on_hover_text("End the simulation").clicked() {
                         self.stop_sim();
@@ -1000,7 +1144,11 @@ impl View {
                     .unwrap_or_default();
                 ui.label(name).on_hover_text(self.elf.display().to_string());
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                self.select_button(ui);
+                ui.separator();
+                self.pane_switches(ui);
+                ui.separator();
                 if ui
                     .button("⟳ Rotate")
                     .on_hover_text("Rotate the board 90° clockwise")
@@ -1015,7 +1163,7 @@ impl View {
                     .clicked()
                 {
                     let path = self.capture_name(t, "png");
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(Shot::Manual(path))));
+                    self.shoot(&ctx, Shot::Manual(path));
                 }
                 let recording_video = self.manual_clip().map(|c| c.video.as_ref().map_or(0.0, |v| v.seconds()));
                 match recording_video {
@@ -1168,6 +1316,7 @@ impl View {
 
     /// Frame count, Clear, Dock/Pop out, and the frames in `candump -ta` form.
     fn can_contents(&mut self, ui: &mut egui::Ui) {
+        let mut load_dbc = false;
         let mut board = self.session.board.lock().expect("board lock");
         ui.horizontal(|ui| {
             if !self.can_popped {
@@ -1185,27 +1334,7 @@ impl View {
                 self.show_can = false;
             }
             ui.separator();
-            if ui.button("Load DBC…").clicked() {
-                let mut dialog = rfd::FileDialog::new()
-                    .set_title("Load DBC")
-                    .add_filter("CAN database", &["dbc", "DBC"]);
-                if let Some(dir) = self.elf.parent() {
-                    dialog = dialog.set_directory(dir);
-                }
-                if let Some(path) = dialog.pick_file()
-                {
-                    match std::fs::read(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|b| dbc::Dbc::parse(&String::from_utf8_lossy(&b)))
-                    {
-                        Ok(d) => {
-                            let name = path.file_name().unwrap_or_default().to_string_lossy();
-                            self.decoder = Some(dbc::Decoder::new(d, name.into_owned()));
-                        }
-                        Err(e) => board.status = format!("DBC {}: {e}", path.display()),
-                    }
-                }
-            }
+            load_dbc = ui.button("Load DBC…").clicked();
             if let Some(d) = &self.decoder {
                 ui.weak(&d.name);
                 if ui.small_button("✕").on_hover_text("Unload the DBC").clicked() {
@@ -1218,6 +1347,16 @@ impl View {
                 ui.checkbox(&mut self.can_raw, "Raw dump");
             }
         });
+        if load_dbc {
+            // The simulation needs the board while the dialog is open.
+            drop(board);
+            let picked = dialog("Load DBC", self.elf.parent()).add_filter("CAN database", &["dbc", "DBC"]).pick_file();
+            if let Some(p) = picked {
+                self.notice = None;
+                self.load_dbc(&[p]);
+            }
+            return;
+        }
         ui.separator();
         if let (Some(d), false) = (&self.decoder, self.can_raw) {
             drop(board);
@@ -1249,22 +1388,12 @@ impl View {
             cc.egui_ctx.load_texture("d7", color, egui::TextureOptions::LINEAR)
         });
         let can = CanBind::parse(&cfg.sim.can);
-        let mut plot = plot::Plot::new(cfg.plot.window.clamp(0.01, HIST as f64 / 1000.0));
+        let mut plot = plot::Plot::new(cfg.plot.window.clamp(0.01, HIST_S));
         for s in &cfg.plot.signals {
             for a in s.axis.iter().filter_map(|a| plot::Axis::parse(a)) {
                 plot.set(&s.name, a);
             }
         }
-        let mut status = None;
-        let decoder = cfg.sim.dbc.as_ref().and_then(|p| {
-            match std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| dbc::Dbc::parse(&String::from_utf8_lossy(&b))) {
-                Ok(d) => Some(dbc::Decoder::new(d, p.file_name().unwrap_or_default().to_string_lossy().into_owned())),
-                Err(e) => {
-                    status = Some(format!("DBC {}: {e}", p.display()));
-                    None
-                }
-            }
-        });
         let mut shots: Vec<(u64, PathBuf)> = cfg.image.iter().map(|i| (i.at_ns(), i.file.clone())).collect();
         shots.sort_by_key(|s| s.0);
         let clips = cfg
@@ -1282,9 +1411,11 @@ impl View {
                 done: false,
             })
             .collect();
+        let (deliver, taken) = channel();
         let mut view = Self {
             session: Session::stopped(),
             elf: cfg.sim.elf[0].clone(),
+            notice: None,
             can_custom: match &can {
                 CanBind::Iface(i) => i.clone(),
                 _ => "slcan0".into(),
@@ -1294,8 +1425,8 @@ impl View {
             d7,
             show_can: true,
             can_popped: true,
-            rotation: 0,
-            decoder,
+            rotation: chip::START_ROTATION,
+            decoder: None,
             can_raw: false,
             can_diff: false,
             pot: 2048,
@@ -1321,7 +1452,16 @@ impl View {
             finishing: Vec::new(),
             plot,
             show_plot: cfg.plot.show,
+            panes: panes::Panes::default(),
+            taken,
+            deliver,
         };
+        if cfg.panes.xcp {
+            view.open_xcp();
+        }
+        if cfg.panes.debugger {
+            view.open_debugger();
+        }
         if cfg.sim.start {
             // Hold at the first capture before the first quantum runs.
             let hold = view.next_hold();
@@ -1332,15 +1472,16 @@ impl View {
                 view.start_recording();
             }
         }
-        if let Some(s) = status {
-            set_status(&view.session.board, s);
+        if let Some(p) = cfg.sim.dbc {
+            view.load_dbc(&[p]);
         }
         view
     }
 }
 
 impl eframe::App for View {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         ctx.request_repaint();
         let board = self
             .session
@@ -1348,117 +1489,71 @@ impl eframe::App for View {
             .lock()
             .expect("board lock")
             .clone_lights();
-        self.capture_begin(ctx, board.t);
-        self.menu_bar(ctx);
-        self.tool_bar(ctx, board.t, board.speedup);
-        self.input_bar(ctx);
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+        self.capture_begin(board.t);
+        self.panes.poll();
+        if !self.panes.attaching() {
+            self.session.ctrl.update(|s| s.debug_wait = false);
+        }
+        self.menu_bar(ui);
+        self.tool_bar(ui, board.t, board.speedup);
+        self.input_bar(ui);
+        if let Some(n) = self.notice.clone() {
+            egui::Panel::top("notice").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.small_button("✕").on_hover_text("Close").clicked() {
+                        self.notice = None;
+                    }
+                    ui.colored_label(ui.visuals().warn_fg_color, n);
+                });
+            });
+        }
+        egui::Panel::bottom("status").show(ui, |ui| {
             ui.label(&board.status);
         });
         let frames = std::mem::take(&mut self.session.board.lock().expect("board lock").frames);
         if let Some(d) = &mut self.decoder {
             frames.iter().for_each(|f| d.feed(f));
         }
-        self.can_window(ctx);
-        if self.show_plot {
-            egui::SidePanel::right("plot")
-                .resizable(true)
-                .default_width(ctx.content_rect().width() * 0.38)
-                .min_width(260.0)
-                .show(ctx, |ui| {
-                    let b = self.session.board.lock().expect("board lock");
-                    self.plot.learn(&b.cal);
-                    ui.horizontal(|ui| {
-                        ui.strong("Channels");
-                        ui.add(
-                            egui::DragValue::new(&mut self.plot.window)
-                                .range(0.01..=HIST as f64 / 1000.0)
-                                .speed(0.1)
-                                .suffix(" s"),
-                        )
-                        .on_hover_text("Time across the plot");
-                    });
-                    self.plot.table(ui, &b.hist, &b.cal);
-                    ui.separator();
-                    self.plot.draw(ui, &b.hist, &b.cal, b.t as f64 / 1e9);
-                });
-        }
+        self.can_window(&ctx);
         if self.show_can && !self.can_popped {
-            // Docked under the board; drag the top edge to resize it.
-            egui::TopBottomPanel::bottom("can")
+            // Docked under everything; drag the top edge to resize it.
+            egui::Panel::bottom("can")
                 .resizable(true)
-                .default_height(220.0)
-                .min_height(80.0)
-                .max_height(ctx.content_rect().height() * 0.8)
-                .show(ctx, |ui| self.can_contents(ui));
+                .default_size(220.0)
+                .min_size(80.0)
+                .max_size(ctx.content_rect().height() * 0.8)
+                .show(ui, |ui| self.can_contents(ui));
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let available = ui.available_size();
-            let rot = self.rotation;
-            let mut image_size = self.texture.size_vec2();
-            if rot % 2 == 1 {
-                image_size = egui::vec2(image_size.y, image_size.x);
-            }
-            let scale = (available.x / image_size.x).min(available.y / image_size.y);
-            let size = image_size * scale;
-            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-            // Image fraction (x, y) to a point on screen, turned `rot`
-            // quarter turns clockwise.
-            let at = |v: egui::Vec2| {
-                let (mut x, mut y) = (v.x, v.y);
-                for _ in 0..rot {
-                    (x, y) = (1.0 - y, x);
-                }
-                rect.min + rect.size() * egui::vec2(x, y)
-            };
-            let mut mesh = egui::Mesh::with_texture(self.texture.id());
-            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos: at(egui::vec2(x, y)),
-                    uv: egui::pos2(x, y),
-                    color: egui::Color32::WHITE,
+        let width = ui.available_width();
+        if self.panes.any() {
+            // The tools get the most room: the board stands above the plot beside them.
+            egui::Panel::left("board")
+                .resizable(true)
+                .default_size(width * 0.28)
+                .min_size(240.0)
+                .show(ui, |ui| {
+                    if self.show_plot {
+                        egui::Panel::bottom("plot")
+                            .resizable(true)
+                            .default_size(ui.available_height() * 0.6)
+                            .min_size(160.0)
+                            .show(ui, |ui| self.plot_contents(ui));
+                    }
+                    egui::CentralPanel::default().show(ui, |ui| self.board_view(ui, &board));
                 });
+            let note = (!self.session.ctrl.running()).then_some("Stopped. ▶ Run lets the program go on, for XCP and the debugger too.");
+            self.panes.show(ui, &mut self.plot.window, note);
+        } else {
+            if self.show_plot {
+                egui::Panel::right("plot")
+                    .resizable(true)
+                    .default_size(width * 0.38)
+                    .min_size(260.0)
+                    .show(ui, |ui| self.plot_contents(ui));
             }
-            mesh.add_triangle(0, 1, 2);
-            mesh.add_triangle(0, 2, 3);
-            ui.painter().add(egui::Shape::mesh(mesh));
-            let mut mesh = egui::Mesh::with_texture(self.d7[chip::d7_index([board.red, board.green, board.blue])].id());
-            for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
-                let (x, y) = (D7_X + (2.0 * u - 1.0) * chip::D7_HALF.0, D7_Y + (2.0 * v - 1.0) * chip::D7_HALF.1);
-                mesh.vertices.push(egui::epaint::Vertex { pos: at(egui::vec2(x, y)), uv: egui::pos2(u, v), color: egui::Color32::WHITE });
-            }
-            mesh.add_triangle(0, 1, 2);
-            mesh.add_triangle(0, 2, 3);
-            ui.painter().add(egui::Shape::mesh(mesh));
-            // One LED per J1 pad, a little under half the pin pitch wide so
-            // neighbours never overlap. Lit when its pad is high and PB6 low.
-            let board_w = if rot % 2 == 1 { rect.height() } else { rect.width() };
-            let pitch = board_w * 15.7 / 746.0;
-            for (i, (_, _, x, y, c)) in J1_LEDS.iter().enumerate() {
-                let center = at(egui::vec2(*x, *y));
-                let on = board.j1[i] && board.j1_return_low;
-                ui.painter().circle_stroke(
-                    center,
-                    pitch * 0.45,
-                    egui::Stroke::new(1.0, egui::Color32::WHITE),
-                );
-                paint_channel(
-                    ui,
-                    center,
-                    pitch * 0.42,
-                    on,
-                    egui::Color32::from_rgb(c[0], c[1], c[2]),
-                );
-                if on {
-                    ui.painter().circle_filled(
-                        center,
-                        pitch * 0.7,
-                        egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 60),
-                    );
-                }
-            }
-        });
-        self.capture_end(ctx, board.t);
+            egui::CentralPanel::default().show(ui, |ui| self.board_view(ui, &board));
+        }
+        self.capture_end(&ctx, board.t);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1487,6 +1582,97 @@ impl Board {
             t: self.t,
             speedup: self.speedup,
             ..Default::default()
+        }
+    }
+}
+
+impl View {
+    /// The channel table and the plot.
+    fn plot_contents(&mut self, ui: &mut egui::Ui) {
+        let b = self.session.board.lock().expect("board lock");
+        self.plot.learn(&b.cal);
+        ui.horizontal(|ui| {
+            ui.strong("Channels");
+            ui.label("Time scale");
+            ui.add(
+                egui::DragValue::new(&mut self.plot.window)
+                    .range(0.01..=HIST_S)
+                    .speed(0.05)
+                    .max_decimals(3)
+                    .suffix(" s"),
+            )
+            .on_hover_text("Time scale: seconds of virtual time across this plot and that of the XCP pane");
+        });
+        self.plot.table(ui, &b.hist, &b.cal);
+        ui.separator();
+        self.plot.draw(ui, &b.hist, &b.cal, b.t as f64 / 1e9);
+    }
+
+    /// The photograph of the board, with its lights.
+    fn board_view(&self, ui: &mut egui::Ui, board: &Board) {
+        let available = ui.available_size();
+        let rot = self.rotation;
+        let mut image_size = self.texture.resolution_vec2();
+        if rot % 2 == 1 {
+            image_size = egui::vec2(image_size.y, image_size.x);
+        }
+        let scale = (available.x / image_size.x).min(available.y / image_size.y);
+        let size = image_size * scale;
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        // Image fraction (x, y) to a point on screen, turned `rot`
+        // quarter turns clockwise.
+        let at = |v: egui::Vec2| {
+            let (mut x, mut y) = (v.x, v.y);
+            for _ in 0..rot {
+                (x, y) = (1.0 - y, x);
+            }
+            rect.min + rect.size() * egui::vec2(x, y)
+        };
+        let mut mesh = egui::Mesh::with_texture(self.texture.id());
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: at(egui::vec2(x, y)),
+                uv: egui::pos2(x, y),
+                color: egui::Color32::WHITE,
+            });
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        ui.painter().add(egui::Shape::mesh(mesh));
+        let mut mesh = egui::Mesh::with_texture(self.d7[chip::d7_index([board.red, board.green, board.blue])].id());
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            let (x, y) = (D7_X + (2.0 * u - 1.0) * chip::D7_HALF.0, D7_Y + (2.0 * v - 1.0) * chip::D7_HALF.1);
+            mesh.vertices.push(egui::epaint::Vertex { pos: at(egui::vec2(x, y)), uv: egui::pos2(u, v), color: egui::Color32::WHITE });
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        ui.painter().add(egui::Shape::mesh(mesh));
+        // One LED per J1 pad, a little under half the pin pitch wide so
+        // neighbours never overlap. Lit when its pad is high and PB6 low.
+        let board_w = if rot % 2 == 1 { rect.height() } else { rect.width() };
+        let pitch = board_w * 15.7 / 746.0;
+        for (i, (_, _, x, y, c)) in J1_LEDS.iter().enumerate() {
+            let center = at(egui::vec2(*x, *y));
+            let on = board.j1[i] && board.j1_return_low;
+            ui.painter().circle_stroke(
+                center,
+                pitch * 0.45,
+                egui::Stroke::new(1.0, egui::Color32::WHITE),
+            );
+            paint_channel(
+                ui,
+                center,
+                pitch * 0.42,
+                on,
+                egui::Color32::from_rgb(c[0], c[1], c[2]),
+            );
+            if on {
+                ui.painter().circle_filled(
+                    center,
+                    pitch * 0.7,
+                    egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 60),
+                );
+            }
         }
     }
 }
@@ -1560,9 +1746,9 @@ fn paint_channel(ui: &egui::Ui, center: egui::Pos2, radius: f32, on: bool, color
 }
 
 /// The harness thread: one simulation from start to end.
-fn simulate(board: Arc<Mutex<Board>>, ctrl: Arc<Ctrl>, setup: Setup) {
+fn simulate(board: Arc<Mutex<Board>>, ctrl: Arc<Ctrl>, bus: &bus::Bus, setup: Setup) {
     // A crash of the simulator ends the session, not the window.
-    let run = std::panic::AssertUnwindSafe(|| simulate_inner(&board, &ctrl, setup));
+    let run = std::panic::AssertUnwindSafe(|| simulate_inner(&board, &ctrl, bus, setup));
     let result = std::panic::catch_unwind(run)
         .unwrap_or_else(|_| Err("e200-rs crashed; the reason is on standard error".into()));
     if let (Err(e), false) = (result, ctrl.quitting()) {
@@ -1601,7 +1787,7 @@ fn machine(board: &Mutex<Board>, ctrl: &Ctrl, setup: &Setup) -> Result<Box<dyn M
     Ok(Box::new(local))
 }
 
-fn simulate_inner(board: &Mutex<Board>, ctrl: &Ctrl, mut setup: Setup) -> Result<(), String> {
+fn simulate_inner(board: &Mutex<Board>, ctrl: &Ctrl, bus: &bus::Bus, mut setup: Setup) -> Result<(), String> {
     let mut machine = machine(board, ctrl, &setup)?;
     let mut snoop = setup.snoop.take();
     {
@@ -1621,6 +1807,7 @@ fn simulate_inner(board: &Mutex<Board>, ctrl: &Ctrl, mut setup: Setup) -> Result
         let lights = machine.lights()?;
         let frames = machine.frames()?;
         let note = machine.note();
+        bus.give(t, &frames);
         {
             let mut b = board.lock().expect("board lock");
             b.sync(t, lights);
@@ -1642,6 +1829,9 @@ fn simulate_inner(board: &Mutex<Board>, ctrl: &Ctrl, mut setup: Setup) -> Result
         let before = Instant::now();
         let mut waited = false;
         loop {
+            if let Some(port) = ctrl.debug_on.lock().expect("debug lock").take() {
+                machine.debug_on(port);
+            }
             match ctrl.turn(t, waited) {
                 Turn::Quit => return Ok(()),
                 Turn::Go => break,
@@ -1672,6 +1862,9 @@ fn simulate_inner(board: &Mutex<Board>, ctrl: &Ctrl, mut setup: Setup) -> Result
         let drives = std::mem::take(&mut *ctrl.drives.lock().expect("drives lock"));
         for (id, value) in drives {
             machine.drive(&id, value)?;
+        }
+        for f in bus.take() {
+            machine.send(f)?;
         }
         let until = (t / QUANTUM + 1) * QUANTUM;
         while !machine.run(until)? {
@@ -1704,7 +1897,7 @@ impl Board {
         if let Some(rec) = self.rec.as_mut() {
             rec.samples.push(sample);
         }
-        if self.hist.len() >= HIST {
+        while self.hist.front().is_some_and(|s| s.t + config::secs_ns(HIST_S) < t) {
             self.hist.pop_front();
         }
         self.hist.push_back(sample);
@@ -1776,6 +1969,7 @@ mod tests {
                 snoop: None,
                 attach: None,
                 rv1: 0,
+                debugger: None,
             });
             let start = Instant::now();
             while s.board.lock().unwrap().t < 5 * QUANTUM {
@@ -1785,6 +1979,70 @@ mod tests {
             s.end();
             assert_eq!(s.board.lock().unwrap().status, "running");
         }
+    }
+
+    /// Draws one frame and returns the texts in it.
+    fn texts(v: &mut View, ctx: &egui::Context) -> String {
+        let mut frame = eframe::Frame::_new_kittest();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 820.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| eframe::App::ui(v, ui, &mut frame));
+        let text = |s: &egui::epaint::ClippedShape| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        };
+        let texts = out.shapes.iter().filter_map(text).collect::<Vec<_>>().join("\n");
+        out.drop_without_applying_deltas();
+        texts
+    }
+
+    /// An ELF brings the A2L and DBC files of its folder.
+    #[test]
+    fn select_an_elf() {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/wasm/programs/Buttons_Pot_CAN_MPC5744P.elf");
+        let root = std::env::temp_dir().join(format!("sil-select-{}", std::process::id()));
+        for d in ["full", "bare"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            std::fs::copy(&from, root.join(d).join("App.elf")).unwrap();
+        }
+        let (full, bare) = (root.join("full/App.elf"), root.join("bare/App.elf"));
+        let a2l = root.join("full/names.a2l");
+        std::fs::write(&a2l, "").unwrap();
+        std::fs::write(root.join("full/bad.dbc"), "nothing").unwrap();
+        std::fs::write(root.join("full/bus.dbc"), "BO_ 291 Pot: 8 Board\n").unwrap();
+        std::fs::write(root.join("full/lamp.dbc"), "BO_ 292 Lamp: 8 Board\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut cfg = Config::default();
+        cfg.sim.elf.push(from);
+        (cfg.sim.can, cfg.sim.start) = ("off".into(), false);
+        let mut v = View::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, Vec::new());
+        // egui lays out the second row of the toolbar after the first frame.
+        texts(&mut v, &ctx);
+        let t = texts(&mut v, &ctx);
+        assert!(t.contains("Select ELF…"), "{t}");
+
+        v.select_elf(full.clone());
+        assert_eq!((&v.elf, v.a2l()), (&full, Some(a2l.clone())));
+        let d = v.decoder.as_ref().unwrap();
+        assert_eq!((d.name.as_str(), d.dbc.messages.len()), ("bus.dbc, lamp.dbc", 2));
+        assert!(!v.session.ctrl.quitting());
+        texts(&mut v, &ctx);
+        assert!(texts(&mut v, &ctx).contains("bad.dbc"));
+
+        // What is not an ELF changes nothing.
+        v.select_elf(a2l.clone());
+        assert_eq!((&v.elf, v.a2l()), (&full, Some(a2l)));
+        assert!(v.notice.as_ref().unwrap().contains("not an ELF"));
+
+        // Nothing of the program before is left.
+        v.select_elf(bare.clone());
+        assert_eq!((&v.elf, v.a2l(), &v.notice), (&bare, None, &None));
+        assert!(v.decoder.is_none());
+        v.session.end();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

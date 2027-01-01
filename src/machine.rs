@@ -35,6 +35,10 @@ pub trait Machine {
     fn lights(&mut self) -> Result<Lights, String>;
     /// The CAN frames since the last call.
     fn frames(&mut self) -> Result<Vec<CanFrame>, String>;
+    /// Puts a frame from outside on the board's CAN bus.
+    fn send(&mut self, frame: CanFrame) -> Result<(), String>;
+    /// Also takes a debugger from this port, which does not block.
+    fn debug_on(&mut self, port: TcpListener);
     /// Something the user should know, once.
     fn note(&mut self) -> Option<String>;
 }
@@ -46,6 +50,8 @@ pub struct Local {
     /// Bridge problems at which the next note is due.
     can_due: u64,
     gdb: Option<TcpListener>,
+    /// The port of the Debugger pane.
+    pane: Option<TcpListener>,
     debugger: Option<(TcpStream, GdbStub)>,
 }
 
@@ -67,16 +73,17 @@ impl Local {
             can_due: 1,
             chip,
             gdb,
+            pane: None,
             debugger: None,
         })
     }
 
     /// Takes a waiting debugger. It finds the target stopped.
     fn accept(&mut self) -> Result<(), String> {
-        let (Some(listener), None) = (&self.gdb, &self.debugger) else {
+        if self.debugger.is_some() {
             return Ok(());
-        };
-        let Ok((stream, _)) = listener.accept() else {
+        }
+        let Some((stream, _)) = [&self.pane, &self.gdb].into_iter().flatten().find_map(|l| l.accept().ok()) else {
             return Ok(());
         };
         let set = stream
@@ -166,6 +173,15 @@ impl Machine for Local {
 
     fn frames(&mut self) -> Result<Vec<CanFrame>, String> {
         self.chip.frames()
+    }
+
+    fn send(&mut self, frame: CanFrame) -> Result<(), String> {
+        let frame = CanFrame { time: self.chip.now(), ..frame };
+        self.chip.sim.can_send(&self.chip.network, frame).map_err(|e| e.to_string())
+    }
+
+    fn debug_on(&mut self, port: TcpListener) {
+        self.pane = Some(port);
     }
 
     fn note(&mut self) -> Option<String> {
@@ -334,6 +350,15 @@ impl Machine for Remote {
         }
         Ok(r["frames"].as_array().into_iter().flatten().filter_map(frame).collect())
     }
+
+    fn send(&mut self, f: CanFrame) -> Result<(), String> {
+        let network = format!("{}.CAN0", self.device);
+        let data: String = f.data.iter().map(|b| format!("{b:02x}")).collect();
+        self.ask("CAN_SEND", json!({"network": network, "id": f.id, "extended": f.extended, "data": data})).map(|_| ())
+    }
+
+    /// Its debugger is up to the server.
+    fn debug_on(&mut self, _port: TcpListener) {}
 
     fn note(&mut self) -> Option<String> {
         None

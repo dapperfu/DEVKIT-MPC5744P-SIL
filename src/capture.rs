@@ -17,7 +17,7 @@ fn ensure_dir(path: &Path) {
 }
 
 fn to_rgba(img: &ColorImage) -> image::RgbaImage {
-    let [w, h] = img.size;
+    let [w, h] = img.resolution();
     image::RgbaImage::from_raw(w as u32, h as u32, img.as_raw().to_vec()).expect("image size")
 }
 
@@ -69,7 +69,7 @@ impl Video {
             Some("mp4") => &["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-movflags", "+faststart"],
             _ => return Err(format!("{}: use .webm or .mp4", path.display())),
         };
-        let [w, h] = first.size;
+        let [w, h] = first.resolution();
         let exe = std::env::var("FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
         let mut cmd = Command::new(&exe);
         #[cfg(windows)]
@@ -120,7 +120,7 @@ impl Video {
         if count == 0 {
             return;
         }
-        let bytes: Vec<u8> = if img.size == self.size {
+        let bytes: Vec<u8> = if img.resolution() == self.size {
             img.as_raw().to_vec()
         } else {
             let [w, h] = self.size;

@@ -45,7 +45,7 @@ Architecture: $(dpkg --print-architecture)
 Maintainer: dapperfu <dapperfu@users.noreply.github.com>
 Installed-Size: $(du -sk "$pkg/usr" | cut -f1)
 Depends: $linked, $opened
-Recommends: xdg-desktop-portal, ffmpeg
+Recommends: xdg-desktop-portal, ffmpeg, python3
 Section: devel
 Priority: optional
 Homepage: https://github.com/dapperfu/DEVKIT-MPC5744P-SIL
