@@ -15,7 +15,7 @@ use xcp_client::ui::XcpApp;
 use crate::chip::{self, D7_X, D7_Y, J1_LEDS};
 use crate::dbc::Dbc;
 use crate::fonts::{self, Font};
-use crate::link::{self, Link, View};
+use crate::link::{self, CanView, Link, View};
 use crate::sim::{Machine, Program, PROGRAMS};
 use crate::xcp;
 
@@ -34,12 +34,6 @@ const MIN_PRESS: u64 = 50_000_000_000;
 
 /// Files that the user has picked, once they are read.
 type Picked = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
-
-#[derive(Clone, Copy, PartialEq)]
-enum CanView {
-    Frames,
-    Signals,
-}
 
 pub struct Web {
     /// Shared with the XCP client's connection. It is locked while the client
@@ -75,8 +69,8 @@ pub struct Web {
     font: Option<Font>,
     /// The anchor of the page's address that was last followed or set.
     hash: String,
-    /// The view and the program in the page's address.
-    linked: (View, String),
+    /// The view, the tab of vcan0 and the program in the page's address.
+    linked: (View, CanView, String),
 }
 
 impl Web {
@@ -114,7 +108,7 @@ impl Web {
             markdown: CommonMarkCache::default(),
             font: None,
             hash: String::new(),
-            linked: (View::Board, String::new()),
+            linked: (View::Board, CanView::Frames, String::new()),
         };
         fonts::install(&cc.egui_ctx, None);
         let (search, hash) = location();
@@ -130,6 +124,9 @@ impl Web {
         if let Some(v) = link.view {
             self.view = v;
         }
+        if let Some(c) = link.can {
+            self.can_view = c;
+        }
         if let Some(p) = link.program {
             self.load_program(p);
         }
@@ -138,21 +135,24 @@ impl Web {
         }
     }
 
-    fn shown(&self) -> (View, String) {
-        (self.view, self.machine.lock().unwrap().name.clone())
+    fn shown(&self) -> (View, CanView, String) {
+        (self.view, self.can_view, self.machine.lock().unwrap().name.clone())
     }
 
-    /// Follows a new anchor in the address, and keeps the address a link to
-    /// what the page shows.
-    fn sync_address(&mut self) {
+    /// Follows a new anchor in the address.
+    fn read_address(&mut self) {
         let (_, hash) = location();
         if hash != self.hash {
             self.follow(Link::parse("", &hash));
             self.hash = hash;
         }
+    }
+
+    /// Keeps the address a link to what the page shows.
+    fn write_address(&mut self) {
         let shown = self.shown();
         if shown != self.linked {
-            let (search, hash) = link::address(shown.0, &shown.1);
+            let (search, hash) = link::address(shown.0, shown.1, &shown.2);
             set_location(&search, &hash);
             // As the browser has it: it may refuse the change.
             self.hash = location().1;
@@ -627,7 +627,7 @@ fn pick(ctx: egui::Context, picked: Picked) {
 
 impl eframe::App for Web {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.sync_address();
+        self.read_address();
         self.take_files(ui.ctx());
         self.release_buttons(ui.ctx());
         self.simulate();
@@ -654,6 +654,7 @@ impl eframe::App for Web {
             _ => self.board(ui),
         });
         self.about_window(ui.ctx());
+        self.write_address();
         if self.machine.lock().unwrap().running {
             ui.ctx().request_repaint();
         }

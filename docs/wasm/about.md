@@ -65,7 +65,8 @@ for XCP. You can also drop the files on the page.
 ## Links
 
 The address of this page is a link to what it shows: the program after `#`, the view after `?view=`
-(`Board`, `XCP` or `Both`). For example, `?view=Both#Fault_Manager`. Your own files are not in it.
+(`Board`, `XCP` or `Both`), and the tab of **vcan0** after `can=` (`frames` or `signals`). For
+example, `?view=Both&can=signals#Fault_Manager`. Your own files are not in it.
 
 ## Fonts
 
