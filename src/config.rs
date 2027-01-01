@@ -160,12 +160,20 @@ impl Default for Plot {
     }
 }
 
-/// The debugging tools open at the start.
-#[derive(Deserialize, Default, Debug)]
+/// What is open at the start: the board view and the debugging tools.
+#[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields, default)]
 pub struct Panes {
+    /// The board with its plot.
+    pub board: bool,
     pub xcp: bool,
     pub debugger: bool,
+}
+
+impl Default for Panes {
+    fn default() -> Self {
+        Self { board: true, xcp: false, debugger: false }
+    }
 }
 
 #[derive(Deserialize, Debug)]

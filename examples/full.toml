@@ -31,7 +31,8 @@ signals = [
   { name = "D7_green", axis = "R2" },
 ]
 
-[panes]                # debugging tools open at the start
+[panes]                # what is open at the start
+board = true          # the board with its plot
 xcp = false           # xcp-client, on the simulated CAN bus
 debugger = false      # LLDB; Linux, needs LLVM in /opt/e200-toolchain
 

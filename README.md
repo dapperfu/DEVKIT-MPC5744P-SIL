@@ -86,7 +86,7 @@ argument (with none, the Hello World demo runs). [examples/](examples) has
 | `[record]` | `file` (no extension), `formats = ["mf4", "h5"]`, `calibrations` |
 | `[calibration]` | `a2l` (default: the ELF's `.a2l`), XCP `cmd_id` / `res_id` (0x7E0 / 0x7E1) |
 | `[plot]` | `show`, `window` (time scale in s, default 1), `signals = [{ name = "RV1", axis = "L1" }, ...]` |
-| `[panes]` | `xcp`, `debugger`: the [debugging panes](#debugging-in-one-window) open at the start |
+| `[panes]` | `board` (default true), `xcp`, `debugger`: the board view and the [debugging panes](#debugging-in-one-window) open at the start |
 | `[image]` / `[[image]]` | `file` (.png/.jpg), `time` (s) or `step` (1 ms quanta) |
 | `[video]` / `[[video]]` | `file` (.webm VP9 / .mp4 H.264), `start`, `stop` (s), `fps`, `scaled` |
 | `[serve]` | `addr`: no window, WebSocket bridge for other programs |
@@ -99,6 +99,14 @@ unscaled one follows the wall clock. Videos need `ffmpeg` (`FFMPEG` overrides it
 ## Debugging in one window
 
 **📈 XCP** and **🐞 Debugger** in the toolbar open two tools beside the board. Use one or both.
+
+- **🖥 Board** hides the board and its plot, so that XCP and the debugger stand next to each other in
+  the whole window.
+- **Undock** at the top of a tool moves it to a window of its own, for example on a second screen.
+  **Dock** there, or closing that window, puts it back. The tool stays connected all the while.
+- **📷 All views** saves each open view, docked or not, to a PNG of its own in the working directory:
+  `<program>_<time>s_sil.png`, `_xcp.png` and `_lldb.png`. Each fills the window for a moment while
+  virtual time stands still.
 
 **XCP** is [xcp-client](https://github.com/dapperfu/xcp-tools-rs). It connects by itself, straight to the
 simulated CAN bus, so it needs no `vcan0`. The variables come from the ELF's `.a2l` or, without one,

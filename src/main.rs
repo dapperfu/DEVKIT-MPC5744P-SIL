@@ -31,6 +31,7 @@ mod xcp;
 use chip::{candump_display, Lights, D7_X, D7_Y, J1_LEDS};
 use config::{Config, Format};
 use link::Endpoint;
+use panes::Screen;
 use machine::{Local, Machine, Remote};
 use record::{CalEvent, Recording, Sample};
 
@@ -462,6 +463,22 @@ enum Shot {
     Sync(u64),
     /// The toolbar's screenshot button.
     Manual(PathBuf),
+    /// The view that `Tour` shows.
+    Screen,
+}
+
+/// Frames a view is drawn before it is captured, so that its layout is settled.
+const SETTLE: u32 = 4;
+
+/// Captures of the open views, one after the other. Each has the window to
+/// itself for a moment, and virtual time stands still meanwhile.
+struct Tour {
+    /// Virtual time of the captures.
+    t: u64,
+    left: VecDeque<(Screen, PathBuf)>,
+    /// Frames the first of `left` has been drawn.
+    frames: u32,
+    saved: Vec<String>,
 }
 
 struct View {
@@ -510,6 +527,7 @@ struct View {
     scaled: bool,
     /// A screenshot has been asked for and not yet delivered.
     in_flight: bool,
+    tour: Option<Tour>,
     /// The hold last given to the harness.
     hold: Option<u64>,
     stop_at: Option<u64>,
@@ -521,6 +539,8 @@ struct View {
     finishing: Vec<thread::JoinHandle<()>>,
     plot: plot::Plot,
     show_plot: bool,
+    /// The board with its plot. Without it the tools have the window.
+    show_board: bool,
     panes: panes::Panes,
     /// Screenshots that have been taken, and where egui delivers them.
     taken: Receiver<(Shot, Arc<egui::ColorImage>)>,
@@ -564,8 +584,9 @@ impl View {
         }
     }
 
-    /// The switches of the two panes.
+    /// The switches of the board view and the two panes.
     fn pane_switches(&mut self, ui: &mut egui::Ui) {
+        ui.toggle_value(&mut self.show_board, "🖥 Board").on_hover_text("The board with its plot");
         let mut xcp = self.panes.xcp_open();
         let about = "Measure and calibrate the program over the simulated CAN bus";
         if ui.toggle_value(&mut xcp, "📈 XCP").on_hover_text(about).changed() {
@@ -808,7 +829,8 @@ impl View {
             .filter(|c| !c.done && c.scaled)
             .map(|c| c.next.max(c.start));
         let stop = self.stop_at.filter(|_| !self.stopped_at_end);
-        shots.chain(clips).chain(stop).min()
+        let tour = self.tour.as_ref().map(|tour| tour.t);
+        shots.chain(clips).chain(stop).chain(tour).min()
     }
 
     /// Takes a captured frame at virtual time `t`: saves the images due and
@@ -874,6 +896,42 @@ impl View {
         });
     }
 
+    /// The views that are open, docked or not.
+    fn screens(&self) -> Vec<Screen> {
+        let open = [
+            (self.show_board, Screen::Sil),
+            (self.panes.xcp_open(), Screen::Xcp),
+            (self.panes.debugger_open(), Screen::Lldb),
+        ];
+        open.into_iter().filter(|(open, _)| *open).map(|(_, s)| s).collect()
+    }
+
+    /// Starts to capture every open view to a file of its own.
+    fn shoot_screens(&mut self, t: u64) {
+        let name = |s: Screen| {
+            let stem = self.capture_name(t, "png").with_extension("");
+            (s, PathBuf::from(format!("{}_{}.png", stem.display(), s.suffix())))
+        };
+        let left = self.screens().into_iter().map(name).collect();
+        self.tour = Some(Tour { t, left, frames: 0, saved: Vec::new() });
+    }
+
+    /// Saves the view that was captured, and goes on to the next one.
+    fn screen_taken(&mut self, img: &egui::ColorImage) {
+        let Some(tour) = &mut self.tour else { return };
+        if let Some((_, path)) = tour.left.pop_front() {
+            tour.saved.push(match capture::save_image(img, &path) {
+                Ok(()) => format!("saved {}", path.display()),
+                Err(e) => e,
+            });
+        }
+        tour.frames = 0;
+        if tour.left.is_empty() {
+            set_status(&self.session.board, tour.saved.join(", "));
+            self.tour = None;
+        }
+    }
+
     /// Before drawing: takes delivered screenshots and moves the hold on.
     fn capture_begin(&mut self, t: u64) {
         while let Ok((shot, img)) = self.taken.try_recv() {
@@ -889,6 +947,7 @@ impl View {
                     };
                     set_status(&self.session.board, status);
                 }
+                Shot::Screen => self.screen_taken(&img),
             }
         }
         // Unscaled videos past their end get no more frames.
@@ -914,6 +973,14 @@ impl View {
     /// After drawing: asks for a screenshot of this frame when one is due,
     /// and closes the window when a `[sim] exit` run is done.
     fn capture_end(&mut self, ctx: &egui::Context, t: u64) {
+        if let Some(tour) = &mut self.tour {
+            // Scheduled captures wait: they are of the window as the user has it.
+            tour.frames += 1;
+            if tour.frames == SETTLE {
+                self.shoot(ctx, Shot::Screen);
+            }
+            return;
+        }
         let alive = !self.session.ctrl.quitting();
         let held = self.hold.is_some_and(|h| t >= h);
         let wall = self.clips.iter().any(|c| !c.done && !c.scaled && t >= c.start && t < c.stop);
@@ -1058,15 +1125,17 @@ impl View {
                 });
                 ui.menu_button("View", |ui| {
                     self.pane_switches(ui);
+                    ui.add_enabled(self.panes.xcp_open(), egui::Checkbox::new(&mut self.panes.xcp_out, "Undock XCP"));
+                    ui.add_enabled(self.panes.debugger_open(), egui::Checkbox::new(&mut self.panes.debugger_out, "Undock Debugger"));
                     ui.separator();
-                    ui.checkbox(&mut self.show_plot, "Plot");
+                    ui.add_enabled(self.show_board, egui::Checkbox::new(&mut self.show_plot, "Plot"));
                     ui.checkbox(&mut self.show_can, "CAN Frames");
                     ui.add_enabled(
                         self.show_can,
                         egui::Checkbox::new(&mut self.can_popped, "Pop out CAN Frames"),
                     );
                     ui.separator();
-                    if ui.button("⟳ Rotate board").clicked() {
+                    if ui.add_enabled(self.show_board, egui::Button::new("⟳ Rotate board")).clicked() {
                         self.rotation = (self.rotation + 1) % 4;
                     }
                 });
@@ -1150,7 +1219,7 @@ impl View {
                 self.pane_switches(ui);
                 ui.separator();
                 if ui
-                    .button("⟳ Rotate")
+                    .add_enabled(self.show_board, egui::Button::new("⟳ Rotate"))
                     .on_hover_text("Rotate the board 90° clockwise")
                     .clicked()
                 {
@@ -1164,6 +1233,15 @@ impl View {
                 {
                     let path = self.capture_name(t, "png");
                     self.shoot(&ctx, Shot::Manual(path));
+                }
+                let views = self.screens();
+                let names = views.iter().map(|s| format!("_{}.png", s.suffix())).collect::<Vec<_>>().join(", ");
+                if ui
+                    .add_enabled(!views.is_empty() && self.tour.is_none(), egui::Button::new("📷 All views"))
+                    .on_hover_text(format!("Show each open view in the whole window and save it in the working directory: {names}"))
+                    .clicked()
+                {
+                    self.shoot_screens(t);
                 }
                 let recording_video = self.manual_clip().map(|c| c.video.as_ref().map_or(0.0, |v| v.seconds()));
                 match recording_video {
@@ -1444,6 +1522,7 @@ impl View {
             clips,
             scaled: true,
             in_flight: false,
+            tour: None,
             hold: None,
             stop_at: cfg.sim.stop_at.map(config::secs_ns),
             stopped_at_end: false,
@@ -1452,6 +1531,7 @@ impl View {
             finishing: Vec::new(),
             plot,
             show_plot: cfg.plot.show,
+            show_board: cfg.panes.board,
             panes: panes::Panes::default(),
             taken,
             deliver,
@@ -1514,8 +1594,13 @@ impl eframe::App for View {
         if let Some(d) = &mut self.decoder {
             frames.iter().for_each(|f| d.feed(f));
         }
-        self.can_window(&ctx);
-        if self.show_can && !self.can_popped {
+        // The view that is captured now has the window to itself.
+        let alone = self.tour.as_ref().and_then(|tour| tour.left.front()).map(|(s, _)| *s);
+        let tool = alone.filter(|s| *s != Screen::Sil);
+        if tool.is_none() {
+            self.can_window(&ctx);
+        }
+        if self.show_can && !self.can_popped && tool.is_none() {
             // Docked under everything; drag the top edge to resize it.
             egui::Panel::bottom("can")
                 .resizable(true)
@@ -1524,8 +1609,22 @@ impl eframe::App for View {
                 .max_size(ctx.content_rect().height() * 0.8)
                 .show(ui, |ui| self.can_contents(ui));
         }
+        let note = (!self.session.ctrl.running()).then_some("Stopped. ▶ Run lets the program go on, for XCP and the debugger too.");
+        let of = self.elf.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.panes.show_undocked(&ctx, &mut self.plot.window, note, &of, tool);
         let width = ui.available_width();
-        if self.panes.any() {
+        let docked = self.panes.docked();
+        if let Some(tool) = tool {
+            self.panes.show_alone(ui, &mut self.plot.window, note, tool);
+        } else if !self.show_board {
+            if docked {
+                self.panes.show(ui, &mut self.plot.window, note, false);
+            } else {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.centered_and_justified(|ui| ui.weak("Nothing is docked here. Board, XCP and Debugger in the toolbar open a view."));
+                });
+            }
+        } else if docked && alone.is_none() {
             // The tools get the most room: the board stands above the plot beside them.
             egui::Panel::left("board")
                 .resizable(true)
@@ -1541,8 +1640,7 @@ impl eframe::App for View {
                     }
                     egui::CentralPanel::default().show(ui, |ui| self.board_view(ui, &board));
                 });
-            let note = (!self.session.ctrl.running()).then_some("Stopped. ▶ Run lets the program go on, for XCP and the debugger too.");
-            self.panes.show(ui, &mut self.plot.window, note);
+            self.panes.show(ui, &mut self.plot.window, note, true);
         } else {
             if self.show_plot {
                 egui::Panel::right("plot")
@@ -2043,6 +2141,81 @@ mod tests {
         assert!(v.decoder.is_none());
         v.session.end();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The board can be hidden, and a tool undocked and docked again.
+    #[test]
+    fn board_and_docking() {
+        let elf = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/wasm/programs/Buttons_Pot_CAN_MPC5744P.elf");
+        let ctx = egui::Context::default();
+        let mut cfg = Config::default();
+        cfg.sim.elf.push(elf);
+        (cfg.sim.can, cfg.sim.start, cfg.panes.xcp) = ("off".into(), false, true);
+        let mut v = View::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, Vec::new());
+        let draw = |v: &mut View| {
+            texts(v, &ctx);
+            texts(v, &ctx)
+        };
+        let has = |t: &str, line: &str| t.lines().any(|l| l == line);
+        // "Channels" heads the plot of the board.
+        let t = draw(&mut v);
+        assert!(has(&t, "Channels") && has(&t, "Undock"), "{t}");
+        v.show_board = false;
+        let t = draw(&mut v);
+        assert!(!has(&t, "Channels") && has(&t, "Undock"), "{t}");
+
+        // Undocked it stays open, and leaves the main window to the rest.
+        v.panes.xcp_out = true;
+        let t = draw(&mut v);
+        assert!(has(&t, "Dock") && !has(&t, "Undock") && t.contains("Nothing is docked"), "{t}");
+        assert!(v.panes.xcp_open() && !v.panes.docked());
+        v.show_board = true;
+        let t = draw(&mut v);
+        assert!(has(&t, "Channels") && has(&t, "Dock"), "{t}");
+        v.panes.xcp_out = false;
+        assert!(has(&draw(&mut v), "Undock") && v.panes.docked());
+    }
+
+    /// Each open view is captured alone, to a file of its own, and then the
+    /// window is as before.
+    #[test]
+    fn captures_every_view() {
+        let elf = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/wasm/programs/Buttons_Pot_CAN_MPC5744P.elf");
+        let dir = std::env::temp_dir().join(format!("sil-views-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let mut cfg = Config::default();
+        cfg.sim.elf.push(elf);
+        (cfg.sim.can, cfg.sim.start, cfg.panes.xcp) = ("off".into(), false, true);
+        let mut v = View::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, Vec::new());
+        v.panes.xcp_out = true;
+        let has = |t: &str, line: &str| t.lines().any(|l| l == line);
+        let image = Arc::new(egui::ColorImage::filled([4, 4], egui::Color32::RED));
+        assert_eq!(v.screens(), [Screen::Sil, Screen::Xcp]);
+
+        v.shoot_screens(1_500_000_000);
+        let names = ["sil", "xcp"].map(|s| format!("Buttons_Pot_CAN_MPC5744P_1.500s_{s}.png"));
+        let left = &mut v.tour.as_mut().unwrap().left;
+        assert!(left.iter().map(|(_, p)| p).eq(names.iter().map(Path::new)));
+        left.iter_mut().for_each(|(_, p)| *p = dir.join(&*p));
+        assert_eq!(v.next_hold(), Some(1_500_000_000));
+        texts(&mut v, &ctx);
+        assert!(has(&texts(&mut v, &ctx), "Channels"));
+        v.deliver.send((Shot::Screen, Arc::clone(&image))).unwrap();
+        texts(&mut v, &ctx);
+        let t = texts(&mut v, &ctx);
+        assert!(!has(&t, "Channels") && has(&t, "Dock"), "{t}");
+        v.deliver.send((Shot::Screen, image)).unwrap();
+        texts(&mut v, &ctx);
+        let t = texts(&mut v, &ctx);
+        assert!(has(&t, "Channels") && has(&t, "Dock"), "{t}");
+        assert!(v.tour.is_none() && v.panes.xcp_out && v.next_hold().is_none());
+        assert!(names.iter().all(|n| dir.join(n).is_file()));
+
+        // A view that is not open gets no file.
+        v.show_board = false;
+        assert_eq!(v.screens(), [Screen::Xcp]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

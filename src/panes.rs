@@ -15,8 +15,8 @@ use crate::HIST_S;
 /// Whether this system has the Debugger pane.
 pub const DEBUGGER: bool = cfg!(target_os = "linux");
 
-/// The tools stand side by side from this width on, in points, else one above
-/// the other.
+/// Beside the board, the tools stand side by side from this width on, in
+/// points, else one above the other.
 const SIDE_BY_SIDE: f32 = 1000.0;
 
 /// How often the server is asked: a program that has just started may not
@@ -67,11 +67,49 @@ impl Xcp {
     }
 }
 
+/// A view that fills the window while it is captured.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Screen {
+    Sil,
+    Xcp,
+    Lldb,
+}
+
+impl Screen {
+    /// The end of the name of its file.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Screen::Sil => "sil",
+            Screen::Xcp => "xcp",
+            Screen::Lldb => "lldb",
+        }
+    }
+}
+
+/// The part of the width that the XCP pane has beside the debugger, and the
+/// width it was last applied to.
+#[derive(Clone, Copy)]
+struct Split {
+    part: f32,
+    of: f32,
+}
+
+impl Default for Split {
+    fn default() -> Self {
+        Self { part: 0.5, of: 0.0 }
+    }
+}
+
 #[derive(Default)]
 pub struct Panes {
+    /// Without the board, and with it.
+    splits: [Split; 2],
     xcp: Option<Xcp>,
     #[cfg(target_os = "linux")]
     debugger: Option<periscope::ui::App>,
+    /// The tool is undocked: in a window of its own, while it is open.
+    pub xcp_out: bool,
+    pub debugger_out: bool,
 }
 
 /// A free port for the debugger, on this computer only.
@@ -148,40 +186,139 @@ impl Panes {
         }
     }
 
-    /// Draws the open tools into the rest of `ui`. `window` is the time scale,
-    /// in seconds, that the XCP plot shares with the one of the board.
-    pub fn show(&mut self, ui: &mut egui::Ui, window: &mut f64, note: Option<&str>) {
-        if let Some(note) = note {
-            egui::Panel::top("note").show(ui, |ui| ui.colored_label(ui.visuals().warn_fg_color, note));
-        }
-        let both = self.xcp_open() && self.debugger_open();
-        if let Some(x) = &mut self.xcp {
-            let mut draw = |ui: &mut egui::Ui| {
-                x.app.window_s = *window;
-                x.app.show(ui);
-                *window = x.app.window_s.min(HIST_S);
-            };
-            if both && ui.available_width() < SIDE_BY_SIDE {
+    /// Whether a tool is open in the main window.
+    pub fn docked(&self) -> bool {
+        (self.xcp_open() && !self.xcp_out) || (self.debugger_open() && !self.debugger_out)
+    }
+
+    /// Draws the docked tools into the rest of `ui`. `window` is the time scale,
+    /// in seconds, that the XCP plot shares with the one of the board. With the
+    /// `board` beside them, they stand one above the other if there is no room.
+    pub fn show(&mut self, ui: &mut egui::Ui, window: &mut f64, note: Option<&str>, board: bool) {
+        show_note(ui, note);
+        let xcp = self.xcp_open() && !self.xcp_out;
+        let debugger = self.debugger_open() && !self.debugger_out;
+        if xcp && debugger {
+            if board && ui.available_width() < SIDE_BY_SIDE {
                 egui::Panel::bottom("xcp_below")
                     .resizable(true)
                     .default_size(ui.available_height() * 0.45)
                     .min_size(160.0)
-                    .show(ui, |ui| draw(ui));
-            } else if both {
-                egui::Panel::right("xcp")
-                    .resizable(true)
-                    .default_size(ui.available_width() * 0.45)
-                    .min_size(280.0)
-                    .show(ui, |ui| draw(ui));
+                    .show(ui, |ui| self.xcp_pane(ui, window));
             } else {
-                egui::CentralPanel::default().show(ui, |ui| draw(ui));
+                // Each layout keeps the split it was given.
+                let id = if board { "xcp" } else { "xcp_half" };
+                let mut split = self.splits[usize::from(board)];
+                let width = ui.available_width();
+                let mut panel = egui::Panel::right(id).resizable(true).min_size(280.0);
+                if split.of != width {
+                    // egui keeps points: another window size, another width.
+                    panel = panel.exact_size((width * split.part).max(280.0));
+                }
+                let drawn = panel.show(ui, |ui| self.xcp_pane(ui, window)).response.rect.width();
+                if split.of == width {
+                    split.part = drawn / width;
+                }
+                split.of = width;
+                self.splits[usize::from(board)] = split;
             }
+        } else if xcp {
+            egui::CentralPanel::default().show(ui, |ui| self.xcp_pane(ui, window));
         }
-        #[cfg(target_os = "linux")]
-        if let Some(d) = &mut self.debugger {
-            egui::CentralPanel::default().show(ui, |ui| d.show(ui));
+        if debugger {
+            egui::CentralPanel::default().show(ui, |ui| self.debugger_pane(ui));
         }
     }
+
+    /// Draws one tool, docked or not, into the rest of `ui`.
+    pub fn show_alone(&mut self, ui: &mut egui::Ui, window: &mut f64, note: Option<&str>, tool: Screen) {
+        show_note(ui, note);
+        egui::CentralPanel::default().show(ui, |ui| match tool {
+            Screen::Xcp => self.xcp_pane(ui, window),
+            Screen::Lldb => self.debugger_pane(ui),
+            Screen::Sil => {}
+        });
+    }
+
+    /// Draws the undocked tools, each in a window of its own. `of` names the
+    /// program in the titles. The tool that is `away`, in the main window to be
+    /// captured, leaves its window empty: without it, the window would close
+    /// and lose its place.
+    pub fn show_undocked(&mut self, ctx: &egui::Context, window: &mut f64, note: Option<&str>, of: &str, away: Option<Screen>) {
+        if self.xcp_open() && self.xcp_out {
+            let closed = own_window(ctx, "xcp_window", format!("XCP: {of}"), |ui| {
+                if away != Some(Screen::Xcp) {
+                    show_note(ui, note);
+                    egui::CentralPanel::default().show(ui, |ui| self.xcp_pane(ui, window));
+                }
+            });
+            self.xcp_out &= !closed;
+        }
+        if self.debugger_open() && self.debugger_out {
+            let closed = own_window(ctx, "debugger_window", format!("Debugger: {of}"), |ui| {
+                if away != Some(Screen::Lldb) {
+                    show_note(ui, note);
+                    egui::CentralPanel::default().show(ui, |ui| self.debugger_pane(ui));
+                }
+            });
+            self.debugger_out &= !closed;
+        }
+    }
+
+    fn xcp_pane(&mut self, ui: &mut egui::Ui, window: &mut f64) {
+        let close = header(ui, "XCP", &mut self.xcp_out);
+        if let Some(x) = &mut self.xcp {
+            x.app.window_s = *window;
+            x.app.show(ui);
+            *window = x.app.window_s.min(HIST_S);
+        }
+        if close {
+            self.close_xcp();
+        }
+    }
+
+    fn debugger_pane(&mut self, ui: &mut egui::Ui) {
+        let close = header(ui, "Debugger", &mut self.debugger_out);
+        #[cfg(target_os = "linux")]
+        if let Some(d) = &mut self.debugger {
+            d.show(ui);
+        }
+        if close {
+            self.close_debugger();
+        }
+    }
+}
+
+fn show_note(ui: &mut egui::Ui, note: Option<&str>) {
+    if let Some(note) = note {
+        egui::Panel::top("note").show(ui, |ui| ui.colored_label(ui.visuals().warn_fg_color, note));
+    }
+}
+
+/// The name of a tool, Undock or Dock, and whether ✕ was clicked.
+fn header(ui: &mut egui::Ui, name: &str, out: &mut bool) -> bool {
+    ui.horizontal(|ui| {
+        ui.strong(name);
+        let (label, about) = if *out {
+            ("Dock", "Put this back into the main window")
+        } else {
+            ("Undock", "Move this to a window of its own")
+        };
+        if ui.button(label).on_hover_text(about).clicked() {
+            *out = !*out;
+        }
+        ui.button("✕").on_hover_text("Close (reopen from the toolbar or View)").clicked()
+    })
+    .inner
+}
+
+/// Draws into a window of the desktop. Returns whether the user closed it.
+fn own_window(ctx: &egui::Context, id: &str, title: String, mut draw: impl FnMut(&mut egui::Ui)) -> bool {
+    let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([960.0, 720.0]);
+    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(id), builder, |ui, _| {
+        draw(ui);
+        ui.ctx().input(|i| i.viewport().close_requested())
+    })
 }
 
 #[cfg(target_os = "linux")]
