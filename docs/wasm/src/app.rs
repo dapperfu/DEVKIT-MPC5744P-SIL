@@ -14,6 +14,8 @@ use xcp_client::ui::XcpApp;
 
 use crate::chip::{self, D7_X, D7_Y, J1_LEDS};
 use crate::dbc::Dbc;
+use crate::fonts::{self, Font};
+use crate::link::{self, Link, View};
 use crate::sim::{Machine, Program, PROGRAMS};
 use crate::xcp;
 
@@ -32,13 +34,6 @@ const MIN_PRESS: u64 = 50_000_000_000;
 
 /// Files that the user has picked, once they are read.
 type Picked = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
-
-#[derive(Clone, Copy, PartialEq)]
-enum View {
-    Board,
-    Xcp,
-    Both,
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum CanView {
@@ -76,6 +71,12 @@ pub struct Web {
     /// About Demo is open.
     about: bool,
     markdown: CommonMarkCache,
+    /// None until the user picks one: then the page has the look of egui.
+    font: Option<Font>,
+    /// The anchor of the page's address that was last followed or set.
+    hash: String,
+    /// The view and the program in the page's address.
+    linked: (View, String),
 }
 
 impl Web {
@@ -90,7 +91,7 @@ impl Web {
         let machine = Arc::new(Mutex::new(Machine::new()));
         let (module, _) = xcp::module_of(PROGRAMS[0].name, PROGRAMS[0].elf);
         let session = xcp::session(&machine, PROGRAMS[0].name, module);
-        Self {
+        let mut web = Self {
             machine,
             client: XcpApp::new(vec![session], false),
             view: View::Board,
@@ -111,6 +112,51 @@ impl Web {
             pressed: [None; 2],
             about: false,
             markdown: CommonMarkCache::default(),
+            font: None,
+            hash: String::new(),
+            linked: (View::Board, String::new()),
+        };
+        fonts::install(&cc.egui_ctx, None);
+        let (search, hash) = location();
+        web.follow(Link::parse(&search, &hash));
+        web.hash = hash;
+        web.linked = web.shown();
+        web
+    }
+
+    /// Opens what a link asks for.
+    fn follow(&mut self, link: Link) {
+        self.notice = None;
+        if let Some(v) = link.view {
+            self.view = v;
+        }
+        if let Some(p) = link.program {
+            self.load_program(p);
+        }
+        if link.unknown.is_some() {
+            self.notice = link.unknown;
+        }
+    }
+
+    fn shown(&self) -> (View, String) {
+        (self.view, self.machine.lock().unwrap().name.clone())
+    }
+
+    /// Follows a new anchor in the address, and keeps the address a link to
+    /// what the page shows.
+    fn sync_address(&mut self) {
+        let (_, hash) = location();
+        if hash != self.hash {
+            self.follow(Link::parse("", &hash));
+            self.hash = hash;
+        }
+        let shown = self.shown();
+        if shown != self.linked {
+            let (search, hash) = link::address(shown.0, &shown.1);
+            set_location(&search, &hash);
+            // As the browser has it: it may refuse the change.
+            self.hash = location().1;
+            self.linked = shown;
         }
     }
 
@@ -209,11 +255,7 @@ impl Web {
     fn tool_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("tools").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for (view, name, about) in [
-                    (View::Board, "Board", "The board and its CAN bus"),
-                    (View::Xcp, "XCP", "Measure and calibrate the program over vcan0"),
-                    (View::Both, "Both", "Board and XCP side by side"),
-                ] {
+                for (view, name, about) in View::ALL {
                     ui.selectable_value(&mut self.view, view, egui::RichText::new(name).strong()).on_hover_text(about);
                 }
                 ui.separator();
@@ -268,8 +310,26 @@ impl Web {
                 ui.separator();
                 let t = format!("t = {:>9.3} s", m.now().0 as f64 / 1e12);
                 ui.add(egui::Label::new(egui::RichText::new(t).monospace()).extend());
+                drop(m);
+                ui.separator();
+                self.font_list(ui);
+                theme_button(ui);
             });
         });
+    }
+
+    fn font_list(&mut self, ui: &mut egui::Ui) {
+        let before = self.font;
+        let shown = before.map_or("Font".into(), Font::name);
+        let list = egui::ComboBox::from_id_salt("font").width(110.0).height(400.0).selected_text(shown).show_ui(ui, |ui| {
+            for font in Font::all() {
+                ui.selectable_value(&mut self.font, Some(font), font.sample());
+            }
+        });
+        list.response.on_hover_text("Font and size");
+        if let Some(f) = self.font.filter(|_| self.font != before) {
+            f.apply(ui.ctx());
+        }
     }
 
     fn about_window(&mut self, ctx: &egui::Context) {
@@ -502,6 +562,40 @@ fn signals(ui: &mut egui::Ui, m: &Machine) {
     });
 }
 
+/// Light or Dark, whichever is not on, at the right end of the toolbar.
+fn theme_button(ui: &mut egui::Ui) {
+    let (text, theme) = if ui.visuals().dark_mode {
+        ("☀ Light", egui::ThemePreference::Light)
+    } else {
+        ("🌙 Dark", egui::ThemePreference::Dark)
+    };
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text_width = ui.painter().layout_no_wrap(text.into(), font, egui::Color32::WHITE).size().x;
+    let width = text_width + 2.0 * ui.spacing().button_padding.x;
+    // Without room in this row, the button goes to the start of the next.
+    let free = ui.available_size_before_wrap().x - width;
+    if free > 0.0 {
+        ui.add_space(free);
+    }
+    if ui.button(text).on_hover_text("Change the colours of the page").clicked() {
+        ui.ctx().set_theme(theme);
+    }
+}
+
+/// The query and the anchor of the page's address.
+fn location() -> (String, String) {
+    let Some(l) = web_sys::window().map(|w| w.location()) else { return Default::default() };
+    (l.search().unwrap_or_default(), l.hash().unwrap_or_default())
+}
+
+/// Changes them without loading the page again or adding to its history.
+fn set_location(search: &str, hash: &str) {
+    let Some(w) = web_sys::window() else { return };
+    let (Ok(path), Ok(history)) = (w.location().pathname(), w.history()) else { return };
+    // A browser may refuse this for a page from disk. Then the address stays as it is.
+    let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&format!("{path}{search}{hash}")));
+}
+
 /// Asks for files. They arrive in `picked` once the user has chosen some.
 fn pick(ctx: egui::Context, picked: Picked) {
     let input = web_sys::window()
@@ -533,6 +627,7 @@ fn pick(ctx: egui::Context, picked: Picked) {
 
 impl eframe::App for Web {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.sync_address();
         self.take_files(ui.ctx());
         self.release_buttons(ui.ctx());
         self.simulate();

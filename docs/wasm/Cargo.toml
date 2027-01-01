@@ -27,7 +27,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # The wasm-bindgen program must have the same version, see Makefile.
 wasm-bindgen = "=0.2.129"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Window", "Document", "HtmlCanvasElement", "HtmlInputElement", "File", "FileList", "Blob"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Location", "History", "HtmlCanvasElement", "HtmlInputElement", "File", "FileList", "Blob"] }
 js-sys = "0.3"
 web-time = "1"
 

@@ -61,3 +61,15 @@ at 20 Hz. The green of D7 breathes.
 
 **Load file…** takes an `.elf` built for the MPC5744P, with a `.dbc` for its CAN frames and an `.a2l`
 for XCP. You can also drop the files on the page.
+
+## Links
+
+The address of this page is a link to what it shows: the program after `#`, the view after `?view=`
+(`Board`, `XCP` or `Both`). For example, `?view=Both#Fault_Manager`. Your own files are not in it.
+
+## Fonts
+
+[OpenDyslexic](https://opendyslexic.org) by Abelardo Gonzalez, licensed under
+[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) and based on Bitstream Vera.
+Liberation Mono by Red Hat, licensed under the SIL Open Font License 1.1.
+Hack by Source Foundry, and Ubuntu by Canonical.

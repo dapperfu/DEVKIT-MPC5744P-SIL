@@ -215,6 +215,11 @@ The [pages workflow](.github/workflows/pages.yml) builds and publishes it, so it
   and `HeartBeatCAN` are included. **About Demo** says what each one does and what to try (text in
   [docs/wasm/about.md](docs/wasm/about.md)). **Load file…**, or dropping a file on the page, runs
   your own; the file stays in the browser.
+- **Links**: an anchor opens a program and `?view=` a view (`Board`, `XCP` or `Both`), for example
+  [sil/index.html?view=Both#Fault_Manager](https://dapperfu.github.io/DEVKIT-MPC5744P-SIL/sil/index.html?view=Both#Fault_Manager).
+  The address follows what you choose in the page, so copy it to share. It cannot carry your own files.
+- **Font and colours**: at the right of the toolbar, OpenDyslexic, Hack or Liberation Mono in 8, 10 or
+  12 pt, and **Light** or **Dark**. The fonts are in the page (from [docs/wasm/fonts](docs/wasm/fonts), with their licences).
 - **Controls**: Run/Stop/Step/Reset, Speed, RV1, SW1 and SW2. D7 and the LEDs on J1 are shown.
   The board starts upright, with RV1 and D7 at the top; **Rotate** turns it 90° clockwise.
   The SW1 and SW2 toggles stay on; the buttons on the photograph are on only while you press them.

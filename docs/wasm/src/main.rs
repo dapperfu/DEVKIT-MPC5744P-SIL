@@ -8,6 +8,8 @@ mod chip;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod dbc;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod link;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod sim;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod vcan;
@@ -16,6 +18,8 @@ mod xcp;
 
 #[cfg(target_arch = "wasm32")]
 mod app;
+#[cfg(target_arch = "wasm32")]
+mod fonts;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
